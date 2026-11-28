@@ -15,11 +15,13 @@ import { z } from "zod"
 import { getCloudWorkerBillingStatus, requireCloudWorkerAccess, setCloudWorkerSubscriptionCancellation } from "../../billing/polar.js"
 import { db } from "../../db.js"
 import { env } from "../../env.js"
-import type { UserOrganizationsContext } from "../../middleware/index.js"
+import type { OrganizationContextVariables, UserOrganizationsContext } from "../../middleware/index.js"
 import { denTypeIdSchema } from "../../openapi.js"
+import type { OrganizationContext } from "../../orgs.js"
 import type { AuthContextVariables } from "../../session.js"
 import { deprovisionWorker, provisionWorker } from "../../workers/provisioner.js"
 import { customDomainForWorker } from "../../workers/vanity-domain.js"
+import { memberHasRole } from "../org/shared.js"
 
 export const createWorkerSchema = z.object({
   name: z.string().min(1),
@@ -59,7 +61,7 @@ export const workerIdParamSchema = z.object({
   id: denTypeIdSchema("worker"),
 })
 
-export type WorkerRouteVariables = AuthContextVariables & Partial<UserOrganizationsContext>
+export type WorkerRouteVariables = AuthContextVariables & Partial<UserOrganizationsContext> & Partial<OrganizationContextVariables>
 
 type WorkerRow = typeof WorkerTable.$inferSelect
 type WorkerInstanceRow = typeof WorkerInstanceTable.$inferSelect
@@ -459,7 +461,50 @@ export async function getWorkerTokensAndConnect(worker: WorkerRow) {
   }
 }
 
-export async function deleteWorkerCascade(worker: WorkerRow) {
+export function canManageWorker(worker: WorkerRow, member: OrganizationContext["currentMember"]) {
+  return (
+    worker.created_by_user_id === member.userId
+    || member.isOwner
+    || memberHasRole(member.role, "admin")
+  )
+}
+
+function affectedRowCount(result: unknown): number {
+  if (Array.isArray(result)) {
+    return affectedRowCount(result[0])
+  }
+  if (isRecord(result)) {
+    if (typeof result.rowsAffected === "number") {
+      return result.rowsAffected
+    }
+    if (typeof result.affectedRows === "number") {
+      return result.affectedRows
+    }
+  }
+  return 0
+}
+
+/**
+ * Deletes exactly the worker row the caller was authorized against. The row is
+ * removed first, matched on the org and creator that were checked, so nothing is
+ * deprovisioned or cleaned up if it changed after authorization. Returns false
+ * when the row no longer matches.
+ */
+export async function deleteWorkerCascade(worker: WorkerRow): Promise<boolean> {
+  const claimed = await db
+    .delete(WorkerTable)
+    .where(and(
+      eq(WorkerTable.id, worker.id),
+      eq(WorkerTable.org_id, worker.org_id),
+      worker.created_by_user_id === null
+        ? isNull(WorkerTable.created_by_user_id)
+        : eq(WorkerTable.created_by_user_id, worker.created_by_user_id),
+    ))
+
+  if (affectedRowCount(claimed) !== 1) {
+    return false
+  }
+
   const instance = await getLatestWorkerInstance(worker.id)
 
   if (worker.destination === "cloud") {
@@ -480,8 +525,9 @@ export async function deleteWorkerCascade(worker: WorkerRow) {
     await tx.delete(WorkerInstanceTable).where(eq(WorkerInstanceTable.worker_id, worker.id))
     await tx.delete(WorkerBundleTable).where(eq(WorkerBundleTable.worker_id, worker.id))
     await tx.delete(AuditEventTable).where(eq(AuditEventTable.worker_id, worker.id))
-    await tx.delete(WorkerTable).where(eq(WorkerTable.id, worker.id))
   })
+
+  return true
 }
 
 export async function getWorkerByIdForOrg(workerId: WorkerId, orgId: OrgId) {

@@ -5,11 +5,12 @@ import type { Hono } from "hono"
 import { describeRoute } from "hono-openapi"
 import { z } from "zod"
 import { db } from "../../db.js"
-import { jsonValidator, paramValidator, queryValidator, requireUserMiddleware, resolveUserOrganizationsMiddleware } from "../../middleware/index.js"
+import { jsonValidator, paramValidator, queryValidator, requireUserMiddleware, resolveOrganizationContextMiddleware, resolveUserOrganizationsMiddleware } from "../../middleware/index.js"
 import { denTypeIdSchema, emptyResponse, forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
 import { getOrganizationLimitStatus } from "../../organization-limits.js"
 import type { WorkerRouteVariables } from "./shared.js"
 import {
+  canManageWorker,
   continueCloudProvisioning,
   createWorkerSchema,
   deleteWorkerCascade,
@@ -447,22 +448,25 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
     describeRoute({
       tags: ["Workers"],
       summary: "Delete worker",
-      description: "Deletes a worker and cascades cleanup for its tokens, runtime records, and provider-specific resources.",
+      description: "Deletes a worker and cascades cleanup for its tokens, runtime records, and provider-specific resources. Only the worker's creator or an organization owner or admin can delete it.",
       responses: {
         204: emptyResponse("Worker deleted successfully."),
         400: jsonResponse("The worker deletion path parameters were invalid.", invalidRequestSchema),
         401: jsonResponse("The caller must be signed in to delete workers.", unauthorizedSchema),
+        403: jsonResponse("Only the worker creator or an organization owner or admin can delete this worker.", forbiddenSchema),
         404: jsonResponse("The worker could not be found.", notFoundSchema),
       },
     }),
     requireUserMiddleware,
     resolveUserOrganizationsMiddleware,
+    resolveOrganizationContextMiddleware,
     paramValidator(workerIdParamSchema),
     async (c) => {
     const orgId = c.get("activeOrganizationId")
+    const organizationContext = c.get("organizationContext")
     const params = c.req.valid("param")
 
-    if (!orgId) {
+    if (!orgId || !organizationContext) {
       return c.json({ error: "worker_not_found" }, 404)
     }
 
@@ -478,7 +482,17 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
       return c.json({ error: "worker_not_found" }, 404)
     }
 
-    await deleteWorkerCascade(worker)
+    if (!canManageWorker(worker, organizationContext.currentMember)) {
+      return c.json({
+        error: "forbidden",
+        message: "Only the worker creator or an organization owner or admin can delete this worker.",
+      }, 403)
+    }
+
+    const deleted = await deleteWorkerCascade(worker)
+    if (!deleted) {
+      return c.json({ error: "worker_not_found" }, 404)
+    }
     return c.body(null, 204)
     },
   )
