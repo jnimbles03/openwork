@@ -1610,19 +1610,20 @@ export async function startBridge(config: Config, logger: Logger, reporter?: Bri
         if (event.type === "permission.asked") {
           const permission = event.properties as { id?: string; sessionID?: string };
           if (!permission?.id || !permission.sessionID) continue;
+          // The stream carries every session in the directory (desktop, remote clients, subagents);
+          // only the chat session this router created and is currently running may be answered here.
+          const run = activeRuns.get(keyForSession(resolved, permission.sessionID));
+          if (!run) continue;
           const response = config.permissionMode === "deny" ? "reject" : "always";
           await client.permission.respond({
-            sessionID: permission.sessionID,
+            sessionID: run.sessionID,
             permissionID: permission.id,
             response,
           });
           if (response === "reject") {
-            const run = activeRuns.get(keyForSession(resolved, permission.sessionID));
-            if (run) {
-              await sendText(run.channel, run.identityId, run.peerId, "Permission denied. Update configuration to allow tools.", {
-                kind: "system",
-              });
-            }
+            await sendText(run.channel, run.identityId, run.peerId, "Permission denied. Update configuration to allow tools.", {
+              kind: "system",
+            });
           }
         }
       }
