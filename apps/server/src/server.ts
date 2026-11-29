@@ -998,22 +998,34 @@ function buildConfigTrigger(path: string): ReloadTrigger {
   };
 }
 
-function serializeWorkspace(workspace: ServerConfig["workspaces"][number]) {
-  const { opencodeUsername, opencodePassword, ...rest } = workspace;
+// Engine basic-auth and remote worker tokens let a caller bypass the proxy's
+// scope checks, so they are only returned to holders of the host token.
+function serializeWorkspace(
+  workspace: ServerConfig["workspaces"][number],
+  options: { includeSecrets?: boolean } = {},
+) {
+  const { opencodeUsername, opencodePassword, openworkToken, ...rest } = workspace;
+  const includeSecrets = options.includeSecrets === true;
   const opencodeDirectory = resolveOpencodeDirectory(workspace);
   const opencode =
     workspace.baseUrl || opencodeDirectory || opencodeUsername || opencodePassword
       ? {
           baseUrl: workspace.baseUrl,
           directory: opencodeDirectory ?? undefined,
-          username: opencodeUsername,
-          password: opencodePassword,
+          basicAuth: Boolean(opencodeUsername?.trim() && opencodePassword?.trim()),
+          ...(includeSecrets ? { username: opencodeUsername, password: opencodePassword } : {}),
         }
       : undefined;
   return {
     ...rest,
+    ...(includeSecrets && openworkToken ? { openworkToken } : {}),
     opencode,
   };
+}
+
+function hasValidHostToken(request: Request, config: ServerConfig): boolean {
+  const hostToken = request.headers.get("x-openwork-host-token");
+  return Boolean(hostToken && config.hostToken && hostToken === config.hostToken);
 }
 
 function createRoutes(
@@ -1242,9 +1254,10 @@ function createRoutes(
     return jsonResponse(buildCapabilities(config));
   });
 
-  addRoute(routes, "GET", "/workspaces", "client", async () => {
+  addRoute(routes, "GET", "/workspaces", "client", async (ctx) => {
     const active = config.workspaces[0] ?? null;
-    const items = config.workspaces.map(serializeWorkspace);
+    const includeSecrets = hasValidHostToken(ctx.request, config);
+    const items = config.workspaces.map((workspace) => serializeWorkspace(workspace, { includeSecrets }));
     return jsonResponse({ items, workspaces: items, activeId: active?.id ?? null });
   });
 
@@ -1399,7 +1412,7 @@ function createRoutes(
 
     return jsonResponse({
       activeId: workspace.id,
-      workspaces: config.workspaces.map(serializeWorkspace),
+      workspaces: config.workspaces.map((workspace) => serializeWorkspace(workspace)),
       persisted,
     }, 201);
   });
@@ -1437,7 +1450,7 @@ function createRoutes(
 
     return jsonResponse({
       activeId: config.workspaces[0]?.id ?? null,
-      workspaces: config.workspaces.map(serializeWorkspace),
+      workspaces: config.workspaces.map((workspace) => serializeWorkspace(workspace)),
       persisted,
     });
   });
@@ -1492,8 +1505,8 @@ function createRoutes(
       deleted,
       persisted,
       activeId: active?.id ?? null,
-      items: config.workspaces.map(serializeWorkspace),
-      workspaces: config.workspaces.map(serializeWorkspace),
+      items: config.workspaces.map((workspace) => serializeWorkspace(workspace)),
+      workspaces: config.workspaces.map((workspace) => serializeWorkspace(workspace)),
     });
   });
 

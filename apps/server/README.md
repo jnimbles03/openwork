@@ -82,6 +82,7 @@ Sandbox advertisement (for capability discovery):
 - `GET /capabilities`
 - `GET /whoami`
 - `GET /workspaces`
+  - Workspace payloads report `opencode.basicAuth` instead of the OpenCode username/password. `GET /workspaces` includes `opencode.username`, `opencode.password`, and `openworkToken` only when the request also carries a valid `X-OpenWork-Host-Token`.
 - `GET /workspace/:id/config`
 - `PATCH /workspace/:id/config`
 - `GET /workspace/:id/events`

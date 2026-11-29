@@ -55,6 +55,7 @@ export interface WorkspaceInfo {
   opencode?: {
     baseUrl?: string;
     directory?: string;
+    basicAuth?: boolean;
     username?: string;
     password?: string;
   };

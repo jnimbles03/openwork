@@ -134,12 +134,14 @@ fn opencode_bin_source(notes: &[String], in_path: bool) -> Option<String> {
 fn probe_openwork_managed_opencode(
     server_base_url: &str,
     owner_token: &str,
+    host_token: &str,
 ) -> Result<Option<OpenworkWorkspaceOpencode>, String> {
     let response = ureq::get(&format!(
         "{}/workspaces",
         server_base_url.trim_end_matches('/')
     ))
     .set("Authorization", &format!("Bearer {owner_token}"))
+    .set("X-OpenWork-Host-Token", host_token)
     .call()
     .map_err(|error| error.to_string())?;
     let payload: OpenworkWorkspaceListResponse = response
@@ -381,11 +383,14 @@ pub fn engine_start(
     let managed_opencode = match (
         openwork_info.base_url.as_deref(),
         openwork_info.owner_token.as_deref(),
+        openwork_info.host_token.as_deref(),
     ) {
-        (Some(server_base_url), Some(owner_token)) => {
-            probe_openwork_managed_opencode(server_base_url, owner_token)
+        (Some(server_base_url), Some(owner_token), Some(host_token)) => {
+            probe_openwork_managed_opencode(server_base_url, owner_token, host_token)
         }
-        _ => Err("OpenWork server did not report a base URL and owner token".to_string()),
+        _ => Err(
+            "OpenWork server did not report a base URL, owner token, and host token".to_string(),
+        ),
     };
 
     match managed_opencode {
