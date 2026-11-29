@@ -2,9 +2,9 @@ import type { Hono } from "hono"
 import { describeRoute } from "hono-openapi"
 import { z } from "zod"
 import { jsonValidator, paramValidator, requireUserMiddleware, resolveUserOrganizationsMiddleware } from "../../middleware/index.js"
-import { invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
+import { forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
 import type { WorkerRouteVariables } from "./shared.js"
-import { fetchWorkerRuntimeJson, getWorkerByIdForOrg, parseWorkerIdParam, workerIdParamSchema } from "./shared.js"
+import { fetchWorkerRuntimeJson, getWorkerByIdForOrg, isWorkerCreator, parseWorkerIdParam, workerIdParamSchema } from "./shared.js"
 
 const workerRuntimeResponseSchema = z.object({}).passthrough().meta({ ref: "WorkerRuntimeResponse" })
 
@@ -64,11 +64,12 @@ export function registerWorkerRuntimeRoutes<T extends { Variables: WorkerRouteVa
     describeRoute({
       tags: ["Workers", "Worker Runtime"],
       summary: "Upgrade worker runtime",
-      description: "Forwards a runtime upgrade request to a specific worker and returns the worker runtime's response.",
+      description: "Forwards a runtime upgrade request to a specific worker and returns the worker runtime's response. Only the user who created the worker can upgrade it.",
       responses: {
         200: jsonResponse("Worker runtime upgrade request completed successfully.", workerRuntimeResponseSchema),
         400: jsonResponse("The runtime upgrade request was invalid.", invalidRequestSchema),
         401: jsonResponse("The caller must be signed in to upgrade a worker runtime.", unauthorizedSchema),
+        403: jsonResponse("Only the worker owner can upgrade this worker's runtime.", forbiddenSchema),
         404: jsonResponse("The worker could not be found.", notFoundSchema),
       },
     }),
@@ -77,6 +78,7 @@ export function registerWorkerRuntimeRoutes<T extends { Variables: WorkerRouteVa
     paramValidator(workerIdParamSchema),
     jsonValidator(z.object({}).passthrough()),
     async (c) => {
+    const user = c.get("user")
     const orgId = c.get("activeOrganizationId")
     const params = c.req.valid("param")
     const body = c.req.valid("json")
@@ -95,6 +97,13 @@ export function registerWorkerRuntimeRoutes<T extends { Variables: WorkerRouteVa
     const worker = await getWorkerByIdForOrg(workerId, orgId)
     if (!worker) {
       return c.json({ error: "worker_not_found" }, 404)
+    }
+
+    if (!isWorkerCreator(worker, user.id)) {
+      return c.json({
+        error: "forbidden",
+        message: "Only the worker owner can upgrade this worker's runtime.",
+      }, 403)
     }
 
     const runtime = await fetchWorkerRuntimeJson({
