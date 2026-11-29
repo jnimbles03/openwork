@@ -16,6 +16,7 @@ import {
   getLatestWorkerInstance,
   getWorkerByIdForOrg,
   getWorkerTokensAndConnect,
+  isWorkerCreator,
   listWorkersQuerySchema,
   parseWorkerIdParam,
   toInstanceResponse,
@@ -79,8 +80,8 @@ const workerCreateResponseSchema = z.object({
 
 const workerTokensResponseSchema = z.object({
   tokens: z.object({
-    owner: z.string(),
-    host: z.string(),
+    owner: z.string().nullable(),
+    host: z.string().nullable(),
     client: z.string(),
   }),
   connect: z.object({
@@ -396,7 +397,7 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
     describeRoute({
       tags: ["Workers"],
       summary: "Get worker connection tokens",
-      description: "Returns connection tokens and the resolved OpenWork connect URL for an existing worker.",
+      description: "Returns connection tokens and the resolved OpenWork connect URL for an existing worker. Owner and host tokens are only returned to the user who originally created the worker.",
       responses: {
         200: jsonResponse("Worker connection tokens returned successfully.", workerTokensResponseSchema),
         400: jsonResponse("The worker token path parameters were invalid.", invalidRequestSchema),
@@ -409,6 +410,7 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
     resolveUserOrganizationsMiddleware,
     paramValidator(workerIdParamSchema),
     async (c) => {
+    const user = c.get("user")
     const orgId = c.get("activeOrganizationId")
     const params = c.req.valid("param")
 
@@ -428,7 +430,7 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
       return c.json({ error: "worker_not_found" }, 404)
     }
 
-    const resolved = await getWorkerTokensAndConnect(worker)
+    const resolved = await getWorkerTokensAndConnect(worker, { includeHostToken: isWorkerCreator(worker, user.id) })
     if ("error" in resolved && resolved.error) {
       return new Response(JSON.stringify(resolved.error.body), {
         status: resolved.error.status,
