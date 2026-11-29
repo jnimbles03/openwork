@@ -4786,9 +4786,11 @@ async function verifyOpenworkServer(input: {
     `${input.baseUrl}/health`,
   );
 
-  const headers = { Authorization: `Bearer ${input.token}` };
   const workspaces = await fetchJson(`${input.baseUrl}/workspaces`, {
-    headers,
+    headers: {
+      Authorization: `Bearer ${input.token}`,
+      "X-OpenWork-Host-Token": input.hostToken,
+    },
   });
   const items = Array.isArray(workspaces?.items)
     ? (workspaces.items as Array<Record<string, unknown>>)

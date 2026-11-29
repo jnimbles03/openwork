@@ -947,7 +947,10 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     if (ownerToken) {
       try {
         const list = await fetchJson(`${baseUrl}/workspaces`, {
-          headers: { Authorization: `Bearer ${ownerToken}` },
+          headers: {
+            Authorization: `Bearer ${ownerToken}`,
+            "X-OpenWork-Host-Token": tokens.hostToken,
+          },
         }, 5000);
         const first = Array.isArray(list?.items) ? list.items[0] : undefined;
         const opencode = first?.opencode;
