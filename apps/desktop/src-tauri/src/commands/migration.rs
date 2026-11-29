@@ -100,60 +100,108 @@ fn current_app_bundle_path() -> Result<PathBuf, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn write_macos_migration_script(
-    app: &AppHandle,
-    url: &str,
-    sha256: Option<&str>,
-    sha512: Option<&str>,
-    target: &std::path::Path,
-) -> Result<PathBuf, String> {
-    let cache = app
-        .path()
-        .app_cache_dir()
-        .map_err(|e| format!("Failed to resolve cache dir: {e}"))?;
-    fs::create_dir_all(&cache).map_err(|e| format!("Failed to create cache dir: {e}"))?;
+fn validate_artifact_url(raw: &str) -> Result<String, String> {
+    const MAX_URL_LEN: usize = 2048;
+    let url = raw.trim();
+    if url.is_empty() || url.len() > MAX_URL_LEN {
+        return Err("Electron artifact URL is empty or too long".to_string());
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "Electron artifact URL must start with https://".to_string())?;
 
-    let log_path = cache.join(MIGRATION_INSTALLER_LOG);
-    let script_path = cache.join("openwork-migrate.sh");
+    let bytes = url.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            let valid_escape = i + 2 < bytes.len()
+                && bytes[i + 1].is_ascii_hexdigit()
+                && bytes[i + 2].is_ascii_hexdigit();
+            if !valid_escape {
+                return Err("Electron artifact URL has an invalid percent-escape".to_string());
+            }
+            i += 3;
+            continue;
+        }
+        let allowed = b.is_ascii_alphanumeric() || b"-._~:/?#[]@!&'()*+,;=".contains(&b);
+        if !allowed {
+            return Err("Electron artifact URL contains characters outside RFC 3986".to_string());
+        }
+        i += 1;
+    }
 
-    let sha256_check = match sha256 {
-        Some(hash) => format!(
-            r#"
-expected="{hash}"
-actual=$(shasum -a 256 "$ZIP" | awk '{{print $1}}')
-if [ "$actual" != "$expected" ]; then
-  echo "sha256 mismatch: got $actual, expected $expected" >&2
-  exit 1
-fi
-"#
-        ),
-        None => String::new(),
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Electron artifact URL must name a host without credentials".to_string());
+    }
+    Ok(url.to_string())
+}
+
+#[cfg(target_os = "macos")]
+fn validate_sha256(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
     };
+    if value.len() != 64 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("sha256 must be 64 hexadecimal characters".to_string());
+    }
+    Ok(Some(value.to_ascii_lowercase()))
+}
 
-    let sha512_check = match sha512 {
-        Some(hash) => format!(
-            r#"
-expected_sha512="{hash}"
-actual_sha512=$(openssl dgst -sha512 -binary "$ZIP" | openssl base64 -A)
-if [ "$actual_sha512" != "$expected_sha512" ]; then
-  echo "sha512 mismatch: got $actual_sha512, expected $expected_sha512" >&2
-  exit 1
-fi
-"#
-        ),
-        None => String::new(),
+#[cfg(target_os = "macos")]
+fn validate_sha512(raw: Option<&str>) -> Result<Option<String>, String> {
+    let Some(value) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
     };
+    let body = value.trim_end_matches('=');
+    let padding = value.len() - body.len();
+    let well_formed = value.len() % 4 == 0
+        && padding <= 2
+        && !body.is_empty()
+        && body
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+    if !well_formed {
+        return Err("sha512 must be standard base64".to_string());
+    }
+    Ok(Some(value.to_string()))
+}
 
-    // The script runs detached AFTER Tauri exits. It downloads the Electron
-    // zip, verifies Apple code signing, swaps the .app bundle, and relaunches.
-    let script = format!(
-        r#"#!/bin/bash
+#[cfg(target_os = "macos")]
+fn validate_target_app_path(path: PathBuf) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let text = path
+        .to_str()
+        .ok_or_else(|| "target app path must be valid UTF-8".to_string())?;
+    if text.chars().any(char::is_control) {
+        return Err("target app path contains control characters".to_string());
+    }
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return Err("target app path must be an absolute, normalized path".to_string());
+    }
+    if path.extension().and_then(|s| s.to_str()) != Some("app") {
+        return Err("target app path must point to an .app bundle".to_string());
+    }
+    Ok(path)
+}
+
+/// Request fields are only ever read from the environment, never spliced
+/// into this text, so bash treats them as data.
+#[cfg(target_os = "macos")]
+const MACOS_MIGRATION_SCRIPT: &str = r#"#!/bin/bash
 set -euo pipefail
-exec >>"{log}" 2>&1
+exec >>"$OPENWORK_MIGRATE_LOG" 2>&1
 echo "[migration] script start $(date -u +%FT%TZ)"
 
-TARGET="{target}"
-URL="{url}"
+TARGET="$OPENWORK_MIGRATE_TARGET"
+URL="$OPENWORK_MIGRATE_URL"
+EXPECTED_SHA256="${OPENWORK_MIGRATE_SHA256:-}"
+EXPECTED_SHA512="${OPENWORK_MIGRATE_SHA512:-}"
 WORK=$(mktemp -d /tmp/openwork-migrate-XXXXXX)
 ZIP="$WORK/OpenWork-electron.zip"
 
@@ -161,9 +209,23 @@ ZIP="$WORK/OpenWork-electron.zip"
 sleep 3
 
 echo "[migration] downloading $URL"
-curl --fail --location --silent --show-error --output "$ZIP" "$URL"
-{sha256}
-{sha512}
+curl --fail --location --silent --show-error --proto '=https' --proto-redir '=https' --output "$ZIP" "$URL"
+
+if [ -n "$EXPECTED_SHA256" ]; then
+  actual=$(shasum -a 256 "$ZIP" | awk '{print $1}')
+  if [ "$actual" != "$EXPECTED_SHA256" ]; then
+    echo "sha256 mismatch: got $actual, expected $EXPECTED_SHA256" >&2
+    exit 1
+  fi
+fi
+
+if [ -n "$EXPECTED_SHA512" ]; then
+  actual_sha512=$(openssl dgst -sha512 -binary "$ZIP" | openssl base64 -A)
+  if [ "$actual_sha512" != "$EXPECTED_SHA512" ]; then
+    echo "sha512 mismatch: got $actual_sha512, expected $EXPECTED_SHA512" >&2
+    exit 1
+  fi
+fi
 
 echo "[migration] extracting"
 /usr/bin/unzip -q "$ZIP" -d "$WORK"
@@ -187,15 +249,47 @@ echo "[migration] launching new bundle"
 /usr/bin/open "$TARGET"
 
 echo "[migration] done $(date -u +%FT%TZ)"
-"#,
-        log = log_path.display(),
-        target = target.display(),
-        url = url,
-        sha256 = sha256_check,
-        sha512 = sha512_check,
-    );
+"#;
 
-    fs::write(&script_path, script).map_err(|e| format!("Failed to write script: {e}"))?;
+#[cfg(target_os = "macos")]
+struct MacosMigrationPlan {
+    url: String,
+    sha256: Option<String>,
+    sha512: Option<String>,
+    target: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+fn plan_macos_migration(request: MigrateToElectronRequest) -> Result<MacosMigrationPlan, String> {
+    let url = validate_artifact_url(&request.url)?;
+    let sha256 = validate_sha256(request.sha256.as_deref())?;
+    let sha512 = validate_sha512(request.sha512.as_deref())?;
+    let target = match request.target_app_path {
+        Some(path) => PathBuf::from(path),
+        None => current_app_bundle_path()?,
+    };
+    let target = validate_target_app_path(target)?;
+    Ok(MacosMigrationPlan {
+        url,
+        sha256,
+        sha512,
+        target,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn write_macos_migration_script(app: &AppHandle) -> Result<(PathBuf, PathBuf), String> {
+    let cache = app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| format!("Failed to resolve cache dir: {e}"))?;
+    fs::create_dir_all(&cache).map_err(|e| format!("Failed to create cache dir: {e}"))?;
+
+    let log_path = cache.join(MIGRATION_INSTALLER_LOG);
+    let script_path = cache.join("openwork-migrate.sh");
+
+    fs::write(&script_path, MACOS_MIGRATION_SCRIPT)
+        .map_err(|e| format!("Failed to write script: {e}"))?;
     let mut perms = fs::metadata(&script_path)
         .map_err(|e| format!("Failed to stat script: {e}"))?
         .permissions();
@@ -203,18 +297,37 @@ echo "[migration] done $(date -u +%FT%TZ)"
     perms.set_mode(0o755);
     fs::set_permissions(&script_path, perms).map_err(|e| format!("Failed to chmod script: {e}"))?;
 
-    Ok(script_path)
+    Ok((script_path, log_path))
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_macos_migration_script(script_path: &std::path::Path) -> Result<(), String> {
-    // nohup + background so the script survives this process exiting.
-    Command::new("/bin/bash")
-        .arg("-c")
-        .arg(format!(
-            "nohup bash \"{}\" >/dev/null 2>&1 &",
-            script_path.display()
-        ))
+fn spawn_macos_migration_script(
+    script_path: &std::path::Path,
+    log_path: &std::path::Path,
+    plan: &MacosMigrationPlan,
+) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+
+    let mut command = Command::new("/usr/bin/nohup");
+    command
+        .arg("/bin/bash")
+        .arg(script_path)
+        .env_remove("BASH_ENV")
+        .env_remove("ENV")
+        .env("OPENWORK_MIGRATE_LOG", log_path)
+        .env("OPENWORK_MIGRATE_TARGET", &plan.target)
+        .env("OPENWORK_MIGRATE_URL", &plan.url);
+    match &plan.sha256 {
+        Some(hash) => command.env("OPENWORK_MIGRATE_SHA256", hash),
+        None => command.env_remove("OPENWORK_MIGRATE_SHA256"),
+    };
+    match &plan.sha512 {
+        Some(hash) => command.env("OPENWORK_MIGRATE_SHA512", hash),
+        None => command.env_remove("OPENWORK_MIGRATE_SHA512"),
+    };
+    // Own process group so the script survives this process exiting.
+    command
+        .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -237,18 +350,9 @@ pub async fn migrate_to_electron(
 ) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        let target = match request.target_app_path {
-            Some(path) => PathBuf::from(path),
-            None => current_app_bundle_path()?,
-        };
-        let script = write_macos_migration_script(
-            &app,
-            &request.url,
-            request.sha256.as_deref(),
-            request.sha512.as_deref(),
-            &target,
-        )?;
-        spawn_macos_migration_script(&script)?;
+        let plan = plan_macos_migration(request)?;
+        let (script, log) = write_macos_migration_script(&app)?;
+        spawn_macos_migration_script(&script, &log, &plan)?;
         // Give the script a moment to daemonize before we exit.
         std::thread::sleep(std::time::Duration::from_millis(400));
         app.exit(0);
