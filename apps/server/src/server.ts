@@ -8,7 +8,7 @@ import { addPlugin, listPlugins, normalizePluginSpec, removePlugin } from "./plu
 import { sanitizePortableOpencodeConfig } from "./portable-opencode.js";
 import { addMcp, listMcp, removeMcp, setMcpEnabled } from "./mcp.js";
 import { deleteSkill, listSkills, upsertSkill } from "./skills.js";
-import { installHubSkill, listHubSkills } from "./skill-hub.js";
+import { formatHubRepo, installHubSkill, listHubSkills, resolveHubRepoSelection } from "./skill-hub.js";
 import { deleteCommand, listCommands, repairCommands, upsertCommand } from "./commands.js";
 import { ApiError, formatError } from "./errors.js";
 import { readJsoncFile, updateJsoncPath, updateJsoncTopLevel, writeJsoncFile } from "./jsonc.js";
@@ -2406,19 +2406,27 @@ function createRoutes(
     }
     const body = await readJsonBody(ctx.request);
     const overwrite = body?.overwrite === true;
-    const repoPayload = body?.repo && typeof body.repo === "object" ? (body.repo as Record<string, unknown>) : undefined;
-    const repo = repoPayload
-      ? {
-          owner: typeof repoPayload.owner === "string" ? repoPayload.owner : undefined,
-          repo: typeof repoPayload.repo === "string" ? repoPayload.repo : undefined,
-          ref: typeof repoPayload.ref === "string" ? repoPayload.ref : undefined,
-        }
-      : undefined;
+    const { repo, pinned } = resolveHubRepoSelection(body?.repo);
+    const source = formatHubRepo(repo);
+
+    // Custom repositories can ship arbitrary scripts, so they need an owner
+    // token and an explicit host decision that names the exact source.
+    if (!pinned) {
+      requireClientScope(ctx, "owner");
+      if (config.approval.mode !== "manual") {
+        throw new ApiError(
+          403,
+          "hub_repo_requires_approval",
+          "Installing from a custom hub repository requires manual approval mode",
+          { repo: source },
+        );
+      }
+    }
 
     await requireApproval(ctx, {
       workspaceId: workspace.id,
       action: "skills.install_hub",
-      summary: `Install hub skill ${name}`,
+      summary: pinned ? `Install hub skill ${name}` : `Install hub skill ${name} from ${source}`,
       paths: [join(workspace.path, ".opencode", "skills", name)],
     });
 
@@ -2429,7 +2437,7 @@ function createRoutes(
       actor: ctx.actor ?? { type: "remote" },
       action: "skills.install_hub",
       target: result.path,
-      summary: `Installed hub skill ${name}`,
+      summary: pinned ? `Installed hub skill ${name}` : `Installed hub skill ${name} from ${source}`,
       timestamp: Date.now(),
     });
     emitReloadEvent(ctx.reloadEvents, workspace, "skills", {
