@@ -48,12 +48,16 @@ export function createSystemService(input: {
     },
 
     getHealth(now: Date = new Date()) {
+      const database = input.database.getStatus();
       return {
         service,
         status: "ok" as const,
         startedAt: input.startedAt.toISOString(),
         uptimeMs: Math.max(0, now.getTime() - input.startedAt.getTime()),
-        database: input.database.getStatus(),
+        database: {
+          kind: database.kind,
+          status: database.status,
+        },
       };
     },
 
