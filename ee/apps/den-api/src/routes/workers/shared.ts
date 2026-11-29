@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto"
-import { and, asc, desc, eq, isNull } from "@openwork-ee/den-db/drizzle"
+import { and, asc, desc, eq, inArray, isNull } from "@openwork-ee/den-db/drizzle"
 import {
   AuditEventTable,
   AuthUserTable,
@@ -63,6 +63,7 @@ export type WorkerRouteVariables = AuthContextVariables & Partial<UserOrganizati
 
 type WorkerRow = typeof WorkerTable.$inferSelect
 type WorkerInstanceRow = typeof WorkerInstanceTable.$inferSelect
+type WorkerTokenRow = typeof WorkerTokenTable.$inferSelect
 export type WorkerId = WorkerRow["id"]
 type OrgId = typeof MemberTable.$inferSelect.organizationId
 type UserId = typeof AuthUserTable.$inferSelect.id
@@ -424,17 +425,30 @@ export async function setWorkerBillingSubscription(input: {
   )
 }
 
-export async function getWorkerTokensAndConnect(worker: WorkerRow) {
+export function isWorkerCreator(worker: WorkerRow, userId: string) {
+  return worker.created_by_user_id !== null && worker.created_by_user_id === userId
+}
+
+// The host token is owner scope on the worker's OpenWork server, so only the
+// worker's creator may receive it. Other organization members get the client
+// (collaborator) token only.
+export async function getWorkerTokensAndConnect(worker: WorkerRow, viewerUserId: string) {
+  const includeHostToken = isWorkerCreator(worker, viewerUserId)
+  const scopes: Array<WorkerTokenRow["scope"]> = includeHostToken ? ["host", "client"] : ["client"]
   const tokenRows = await db
     .select()
     .from(WorkerTokenTable)
-    .where(and(eq(WorkerTokenTable.worker_id, worker.id), isNull(WorkerTokenTable.revoked_at)))
+    .where(and(
+      eq(WorkerTokenTable.worker_id, worker.id),
+      inArray(WorkerTokenTable.scope, scopes),
+      isNull(WorkerTokenTable.revoked_at),
+    ))
     .orderBy(asc(WorkerTokenTable.created_at))
 
-  const hostToken = tokenRows.find((entry) => entry.scope === "host")?.token ?? null
+  const hostToken = includeHostToken ? tokenRows.find((entry) => entry.scope === "host")?.token ?? null : null
   const clientToken = tokenRows.find((entry) => entry.scope === "client")?.token ?? null
 
-  if (!hostToken || !clientToken) {
+  if ((includeHostToken && !hostToken) || !clientToken) {
     return {
       error: {
         status: 409,
