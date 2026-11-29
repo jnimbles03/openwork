@@ -1,8 +1,10 @@
 import { createApp } from "../app.js";
 import { createAppDependencies, type AppDependencies } from "../context/app-dependencies.js";
+import { parseAllowedHostsEnv } from "../middleware/host-guard.js";
 import { resolveServerV2Version } from "../version.js";
 
 export type StartServerOptions = {
+  allowedHosts?: Array<string>;
   dependencies?: AppDependencies;
   host?: string;
   port?: number;
@@ -43,7 +45,13 @@ export function startServer(options: StartServerOptions = {}): StartedServer {
     },
     version,
   });
-  const app = createApp({ dependencies });
+  const app = createApp({
+    dependencies,
+    hostGuard: {
+      allowedHosts: options.allowedHosts ?? parseAllowedHostsEnv(process.env.OPENWORK_SERVER_V2_ALLOWED_HOSTS),
+      bindHost: host,
+    },
+  });
   const server = Bun.serve({
     fetch: app.fetch,
     hostname: host,

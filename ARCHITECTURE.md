@@ -212,6 +212,7 @@ OpenWork therefore has two runtime connection modes:
 - OpenWork runs on a desktop/laptop and can host OpenWork server surfaces locally.
 - The OpenCode server runs on loopback (default `127.0.0.1:4096`).
 - The OpenWork server also defaults to loopback-only access. Remote sharing is an explicit opt-in that rebinds the OpenWork server to `0.0.0.0` while keeping OpenCode on loopback.
+- Server V2 rejects requests whose `Host` header is not an IP address, `localhost`, the bind host, or a name listed in `OPENWORK_SERVER_V2_ALLOWED_HOSTS`, so DNS-rebound pages cannot reach the loopback server. Its unauthenticated `/system/health` route returns liveness only; database paths and registry counts stay behind the token-protected `/system/status` and `/system/meta` routes.
 - OpenWork UI connects via the official SDK and listens to events.
 - OpenWork server is the local API/control layer for this mode and owns the managed OpenCode child lifecycle.
 

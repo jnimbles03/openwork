@@ -5,6 +5,7 @@ import type { AppBindings } from "./context/request-context.js";
 import { requestContextMiddleware } from "./context/request-context.js";
 import { buildErrorResponse } from "./http.js";
 import { errorHandlingMiddleware } from "./middleware/error-handler.js";
+import { createHostGuardMiddleware, type HostGuardOptions } from "./middleware/host-guard.js";
 import { requestLoggerMiddleware } from "./middleware/request-logger.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { responseFinalizerMiddleware } from "./middleware/response-finalizer.js";
@@ -12,6 +13,7 @@ import { registerRoutes } from "./routes/index.js";
 
 export type CreateAppOptions = {
   dependencies?: AppDependencies;
+  hostGuard?: HostGuardOptions;
 };
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -22,6 +24,9 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use("*", requestContextMiddleware(dependencies));
   app.use("*", responseFinalizerMiddleware);
   app.use("*", requestLoggerMiddleware);
+  if (options.hostGuard) {
+    app.use("*", createHostGuardMiddleware(options.hostGuard));
+  }
   app.use("*", errorHandlingMiddleware);
 
   registerRoutes(app, dependencies);
