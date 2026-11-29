@@ -59,6 +59,23 @@ export const workerIdParamSchema = z.object({
   id: denTypeIdSchema("worker"),
 })
 
+const runtimeServiceNames = ["openwork-server", "opencode", "opencode-router"] as const
+type RuntimeServiceName = (typeof runtimeServiceNames)[number]
+
+export const runtimeUpgradeSchema = z.object({
+  services: z.array(z.string()).optional(),
+})
+
+export function toRuntimeUpgradeBody(input: z.infer<typeof runtimeUpgradeSchema>): { services?: RuntimeServiceName[] } | null {
+  if (input.services === undefined) {
+    return {}
+  }
+  const services = Array.from(new Set(
+    input.services.filter((name): name is RuntimeServiceName => (runtimeServiceNames as readonly string[]).includes(name)),
+  ))
+  return services.length ? { services } : null
+}
+
 export type WorkerRouteVariables = AuthContextVariables & Partial<UserOrganizationsContext>
 
 type WorkerRow = typeof WorkerTable.$inferSelect
@@ -230,13 +247,17 @@ async function getWorkerRuntimeAccess(workerId: WorkerId) {
   }
 }
 
+export function isWorkerCreator(worker: WorkerRow, userId: string) {
+  return worker.created_by_user_id !== null && worker.created_by_user_id === userId
+}
+
 export async function fetchWorkerRuntimeJson(input: {
-  workerId: WorkerId
+  worker: WorkerRow
   path: string
   method?: "GET" | "POST"
   body?: unknown
 }) {
-  const access = await getWorkerRuntimeAccess(input.workerId)
+  const access = await getWorkerRuntimeAccess(input.worker.id)
   if (!access) {
     return {
       ok: false as const,
@@ -424,7 +445,7 @@ export async function setWorkerBillingSubscription(input: {
   )
 }
 
-export async function getWorkerTokensAndConnect(worker: WorkerRow) {
+export async function getWorkerTokensAndConnect(worker: WorkerRow, options: { includeHostToken: boolean }) {
   const tokenRows = await db
     .select()
     .from(WorkerTokenTable)
@@ -451,8 +472,8 @@ export async function getWorkerTokensAndConnect(worker: WorkerRow) {
 
   return {
     tokens: {
-      owner: hostToken,
-      host: hostToken,
+      owner: options.includeHostToken ? hostToken : null,
+      host: options.includeHostToken ? hostToken : null,
       client: clientToken,
     },
     connect: connect ?? (instance?.url ? { openworkUrl: instance.url, workspaceId: null } : null),

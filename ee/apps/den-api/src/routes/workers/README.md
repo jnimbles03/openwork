@@ -20,5 +20,7 @@ This folder owns worker lifecycle, runtime, billing, and heartbeat routes.
 ## Notes
 
 - Activity heartbeat is the exception: it uses worker tokens instead of user auth
-- Runtime endpoints proxy to the worker runtime using stored host tokens and instance URLs
+- Runtime endpoints proxy to the worker runtime using stored host tokens and instance URLs, and only the worker creator may call them
+- Runtime upgrades forward only allowlisted service names (`openwork-server`, `opencode`, `opencode-router`), never the raw request body
+- Token lookup returns owner/host tokens only to the worker creator; other org members receive the client token only
 - Provisioning logic lives in `src/workers/`, not in the route handlers themselves
