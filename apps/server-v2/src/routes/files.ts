@@ -77,6 +77,15 @@ function requireWorkspaceAccess(c: Context<AppBindings>) {
   return { actorKey, actorKind, requestContext, workspaceId };
 }
 
+// Workspace administration changes the host's registry or runtime, so the
+// shared client token handed to collaborators must not reach these handlers.
+function requireWorkspaceAdministration(c: Context<AppBindings>) {
+  const requestContext = getRequestContext(c);
+  requestContext.services.auth.requireHost(requestContext.actor);
+  const workspaceId = c.req.param("workspaceId") ?? "";
+  return { requestContext, workspaceId };
+}
+
 function createBinaryResponse(inputValue: { buffer?: Uint8Array; filePath?: string; filename: string; size: number }) {
   const headers = new Headers();
   headers.set("Content-Type", "application/octet-stream");
@@ -121,9 +130,7 @@ export function registerFileRoutes(app: Hono<AppBindings>) {
       }, { includeForbidden: true, includeUnauthorized: true }),
     }),
     async (c) => {
-      const requestContext = getRequestContext(c);
-      requestContext.services.auth.requireVisibleRead(requestContext.actor);
-      const workspaceId = c.req.param("workspaceId") ?? "";
+      const { requestContext, workspaceId } = requireWorkspaceAdministration(c);
       const activeWorkspaceId = requestContext.services.files.activateWorkspace(workspaceId);
       return c.json(buildSuccessResponse(requestContext.requestId, { activeWorkspaceId }));
     },
@@ -137,16 +144,14 @@ export function registerFileRoutes(app: Hono<AppBindings>) {
       description: "Updates the persisted display name for a workspace record during migration.",
       responses: withCommonErrorResponses({
         200: jsonResponse("Workspace detail returned successfully.", workspaceDetailResponseSchema),
-      }, { includeInvalidRequest: true, includeUnauthorized: true }),
+      }, { includeForbidden: true, includeInvalidRequest: true, includeUnauthorized: true }),
     }),
     async (c) => {
-      const { requestContext } = readActorKey(c);
-      const workspaceId = c.req.param("workspaceId") ?? "";
+      const { requestContext, workspaceId } = requireWorkspaceAdministration(c);
       const body = await c.req.json();
       const displayName = typeof body?.displayName === "string" ? body.displayName : null;
-      requestContext.services.auth.requireVisibleRead(requestContext.actor);
       requestContext.services.files.updateWorkspaceDisplayName(workspaceId, displayName);
-      const detail = requestContext.services.workspaceRegistry.getById(workspaceId, { includeHidden: requestContext.actor.kind === "host" });
+      const detail = requestContext.services.workspaceRegistry.getById(workspaceId, { includeHidden: true });
       return c.json(buildSuccessResponse(requestContext.requestId, detail));
     },
   );
@@ -159,12 +164,10 @@ export function registerFileRoutes(app: Hono<AppBindings>) {
       description: "Deletes a workspace record from the local Server V2 registry during migration-era host flows.",
       responses: withCommonErrorResponses({
         200: jsonResponse("Workspace deleted successfully.", workspaceDeleteResponseSchema),
-      }, { includeUnauthorized: true }),
+      }, { includeForbidden: true, includeUnauthorized: true }),
     }),
     async (c) => {
-      const { requestContext } = readActorKey(c);
-      requestContext.services.auth.requireVisibleRead(requestContext.actor);
-      const workspaceId = c.req.param("workspaceId") ?? "";
+      const { requestContext, workspaceId } = requireWorkspaceAdministration(c);
       const result = requestContext.services.files.deleteWorkspace(workspaceId);
       return c.json(buildSuccessResponse(requestContext.requestId, result));
     },
@@ -178,12 +181,10 @@ export function registerFileRoutes(app: Hono<AppBindings>) {
       description: "Disposes the runtime instance associated with the workspace through Server V2 and refreshes managed runtime supervision where required.",
       responses: withCommonErrorResponses({
         200: jsonResponse("Workspace runtime instance disposed successfully.", workspaceDisposeResponseSchema),
-      }, { includeUnauthorized: true }),
+      }, { includeForbidden: true, includeUnauthorized: true }),
     }),
     async (c) => {
-      const { requestContext } = readActorKey(c);
-      requestContext.services.auth.requireVisibleRead(requestContext.actor);
-      const workspaceId = c.req.param("workspaceId") ?? "";
+      const { requestContext, workspaceId } = requireWorkspaceAdministration(c);
       const result = await requestContext.services.files.disposeWorkspaceInstance(workspaceId);
       return c.json(buildSuccessResponse(requestContext.requestId, result));
     },
