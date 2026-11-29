@@ -1,5 +1,7 @@
 import { checkBotId } from "botid/server";
 
+import { getPublicBaseUrl } from "./share-utils.ts";
+
 type FixedWindowEntry = {
   count: number;
   resetAt: number;
@@ -10,6 +12,9 @@ const defaultAllowedOrigins = [
   "https://openworklabs.com",
   "https://app.openwork.software",
   "https://openwork.software",
+];
+
+const developmentAllowedOrigins = [
   "http://localhost:5173",
   "http://127.0.0.1:5173",
   "tauri://localhost",
@@ -31,26 +36,44 @@ function now() {
   return Date.now();
 }
 
-function readClientIp(request: Request) {
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  return forwarded || realIp || "unknown";
+function isDevMode() {
+  return String(process.env.OPENWORK_DEV_MODE ?? "").trim() === "1";
 }
 
-function getRequestOrigin(request: Request) {
+// Only the platform-set address is usable as a key: the leading X-Forwarded-For
+// entries are whatever the caller sent, while x-real-ip and the final hop are
+// written by the edge proxy in front of the app.
+function readClientIp(request: Request) {
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  const forwardedHops = (request.headers.get("x-forwarded-for") ?? "")
+    .split(",")
+    .map((value) => value.trim())
+    .filter(Boolean);
+  return forwardedHops.at(-1) || "unknown";
+}
+
+function getShareOrigin() {
   try {
-    return new URL(request.url).origin;
+    return new URL(getPublicBaseUrl()).origin;
   } catch {
     return "";
   }
 }
 
-export function getAllowedOrigins(request: Request) {
+export function getAllowedOrigins() {
   const configured = String(process.env.OPENWORK_PUBLISHER_ALLOWED_ORIGINS ?? "")
     .split(",")
     .map((value) => value.trim())
     .filter(Boolean);
-  return new Set([getRequestOrigin(request), ...defaultAllowedOrigins, ...configured].filter(Boolean));
+  return new Set(
+    [
+      getShareOrigin(),
+      ...defaultAllowedOrigins,
+      ...(isDevMode() ? developmentAllowedOrigins : []),
+      ...configured,
+    ].filter(Boolean),
+  );
 }
 
 export function buildCorsHeaders(request: Request) {
@@ -59,7 +82,7 @@ export function buildCorsHeaders(request: Request) {
     "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type,Accept,X-OpenWork-Bundle-Type,X-OpenWork-Schema-Version,X-OpenWork-Name",
   };
-  if (origin && getAllowedOrigins(request).has(origin)) {
+  if (origin && getAllowedOrigins().has(origin)) {
     headers["Access-Control-Allow-Origin"] = origin;
     headers["Vary"] = "Origin";
   }
@@ -71,7 +94,7 @@ export function validateTrustedOrigin(request: Request) {
   if (!origin) {
     return { ok: false as const, status: 403, message: "A trusted browser origin is required." };
   }
-  if (!getAllowedOrigins(request).has(origin)) {
+  if (!getAllowedOrigins().has(origin)) {
     return { ok: false as const, status: 403, message: "Origin is not allowed to publish bundles." };
   }
   return { ok: true as const, origin };
@@ -109,15 +132,20 @@ export function rateLimitPublishRequest(request: Request) {
   });
 }
 
-export async function verifyShareBotProtection(request: Request) {
-  const requestOrigin = getRequestOrigin(request);
-  const origin = request.headers.get("origin")?.trim() ?? "";
-  if (!origin || origin !== requestOrigin) {
-    return { ok: true as const };
+// The Origin header is caller-supplied, so it never exempts a publish from the
+// bot check.
+export async function verifyShareBotProtection(_request: Request) {
+  let isBot: boolean;
+  try {
+    const result = isDevMode()
+      ? await checkBotId({ developmentOptions: { isDevelopment: true } })
+      : await checkBotId();
+    isBot = result.isBot;
+  } catch {
+    return { ok: false as const, status: 503, message: "Bot protection is unavailable; publishing is disabled." };
   }
 
-  const result = await checkBotId();
-  if (result.isBot) {
+  if (isBot) {
     return { ok: false as const, status: 403, message: "Bot traffic is not allowed for bundle publishing." };
   }
 
