@@ -69,7 +69,9 @@ The packager rejects files that appear to contain secrets in shareable config.
 
 - `OPENWORK_PUBLISHER_ALLOWED_ORIGINS`
   - Optional comma-separated browser origins allowed to publish bundles.
-  - Defaults include the share origin, the hosted OpenWork app origin, and common local dev origins.
+  - Defaults include the `PUBLIC_BASE_URL` origin and the hosted OpenWork app origins.
+  - Local dev origins (localhost, loopback, Tauri) are only added when `OPENWORK_DEV_MODE=1`.
+  - The origin allowlist is a CORS control, not authentication: every publish also passes Vercel BotID, which fails closed outside Vercel unless `OPENWORK_DEV_MODE=1`.
 
 - `LOCAL_BLOB_DIR`
   - Optional local filesystem storage root for bundle JSON.
@@ -98,6 +100,7 @@ Recommended project settings:
 - Output directory: `.next`
 - Install command: `pnpm install --frozen-lockfile`
 - Enable Vercel BotID for the project and keep the bundle routes protected in `app/layout.tsx`.
+- The publish rate limit keys on the platform-set `x-real-ip` header (falling back to the last `X-Forwarded-For` hop), so deploy behind a proxy that overwrites it.
 
 ## Tests
 
