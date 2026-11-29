@@ -1,7 +1,9 @@
 import { homedir } from "node:os";
 import { join, relative } from "node:path";
+import type { Dirent } from "node:fs";
 import { readdir } from "node:fs/promises";
 import type { PluginItem } from "./types.js";
+import { readWorkspaceDirectory } from "./workspace-fs.js";
 import { readJsoncFile, updateJsoncTopLevel } from "./jsonc.js";
 import { opencodeConfigPath, projectPluginsDir } from "./workspace-files.js";
 import { exists } from "./utils.js";
@@ -31,8 +33,15 @@ function pluginListFromConfig(config: Record<string, unknown>): string[] {
 }
 
 async function listPluginFiles(dir: string, scope: "project" | "global", workspaceRoot?: string): Promise<PluginItem[]> {
-  if (!(await exists(dir))) return [];
-  const entries = await readdir(dir, { withFileTypes: true });
+  let entries: Dirent[];
+  if (workspaceRoot) {
+    const listing = await readWorkspaceDirectory(workspaceRoot, dir);
+    if (!listing) return [];
+    entries = listing.entries;
+  } else {
+    if (!(await exists(dir))) return [];
+    entries = await readdir(dir, { withFileTypes: true });
+  }
   const items: PluginItem[] = [];
   for (const entry of entries) {
     if (!entry.isFile()) continue;
@@ -50,7 +59,7 @@ async function listPluginFiles(dir: string, scope: "project" | "global", workspa
 }
 
 export async function listPlugins(workspaceRoot: string, includeGlobal: boolean): Promise<{ items: PluginItem[]; loadOrder: string[] }> {
-  const { data: config } = await readJsoncFile(opencodeConfigPath(workspaceRoot), {} as Record<string, unknown>);
+  const { data: config } = await readJsoncFile(opencodeConfigPath(workspaceRoot), {} as Record<string, unknown>, { root: workspaceRoot });
   const pluginSpecs = pluginListFromConfig(config);
   const items: PluginItem[] = pluginSpecs.map((spec) => ({
     spec,
@@ -74,22 +83,22 @@ export async function listPlugins(workspaceRoot: string, includeGlobal: boolean)
 
 export async function addPlugin(workspaceRoot: string, spec: string): Promise<boolean> {
   validatePluginSpec(spec);
-  const { data: config } = await readJsoncFile(opencodeConfigPath(workspaceRoot), {} as Record<string, unknown>);
+  const { data: config } = await readJsoncFile(opencodeConfigPath(workspaceRoot), {} as Record<string, unknown>, { root: workspaceRoot });
   const pluginSpecs = pluginListFromConfig(config);
   const normalized = normalizePluginSpec(spec);
   const existing = pluginSpecs.find((item) => normalizePluginSpec(item) === normalized);
   if (existing) return false;
   pluginSpecs.push(spec);
-  await updateJsoncTopLevel(opencodeConfigPath(workspaceRoot), { plugin: pluginSpecs });
+  await updateJsoncTopLevel(opencodeConfigPath(workspaceRoot), { plugin: pluginSpecs }, { root: workspaceRoot });
   return true;
 }
 
 export async function removePlugin(workspaceRoot: string, name: string): Promise<boolean> {
-  const { data: config } = await readJsoncFile(opencodeConfigPath(workspaceRoot), {} as Record<string, unknown>);
+  const { data: config } = await readJsoncFile(opencodeConfigPath(workspaceRoot), {} as Record<string, unknown>, { root: workspaceRoot });
   const pluginSpecs = pluginListFromConfig(config);
   const normalized = normalizePluginSpec(name);
   const filtered = pluginSpecs.filter((item) => normalizePluginSpec(item) !== normalized);
   if (filtered.length === pluginSpecs.length) return false;
-  await updateJsoncTopLevel(opencodeConfigPath(workspaceRoot), { plugin: filtered });
+  await updateJsoncTopLevel(opencodeConfigPath(workspaceRoot), { plugin: filtered }, { root: workspaceRoot });
   return true;
 }

@@ -1,10 +1,11 @@
 import { basename, join } from "node:path";
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 
 import { ensureDir, exists } from "./utils.js";
 import { ApiError } from "./errors.js";
 import { openworkConfigPath, opencodeConfigPath } from "./workspace-files.js";
 import { readJsoncFile, writeJsoncFile } from "./jsonc.js";
+import { readWorkspaceText, workspaceEntryStats, writeWorkspaceFile } from "./workspace-fs.js";
 
 const OPENWORK_AGENT = `---
 description: OpenWork default agent
@@ -39,7 +40,7 @@ function normalizePreset(preset: string | null | undefined): string {
 
 async function ensureWorkspaceOpenworkConfig(workspaceRoot: string, preset: string): Promise<void> {
   const path = openworkConfigPath(workspaceRoot);
-  if (await exists(path)) return;
+  if (await workspaceEntryStats(workspaceRoot, path)) return;
   const now = Date.now();
   const config: WorkspaceOpenworkConfig = {
     version: 1,
@@ -51,15 +52,16 @@ async function ensureWorkspaceOpenworkConfig(workspaceRoot: string, preset: stri
     authorizedRoots: [workspaceRoot],
     reload: null,
   };
-  await ensureDir(join(workspaceRoot, ".opencode"));
-  await writeFile(path, JSON.stringify(config, null, 2) + "\n", "utf8");
+  await writeWorkspaceFile(workspaceRoot, path, JSON.stringify(config, null, 2) + "\n");
 }
 
 async function ensureOpencodeConfig(workspaceRoot: string): Promise<void> {
   const path = opencodeConfigPath(workspaceRoot);
-  const { data } = await readJsoncFile<Record<string, unknown>>(path, {
-    $schema: "https://opencode.ai/config.json",
-  });
+  const { data } = await readJsoncFile<Record<string, unknown>>(
+    path,
+    { $schema: "https://opencode.ai/config.json" },
+    { root: workspaceRoot },
+  );
   const next: Record<string, unknown> = data && typeof data === "object" && !Array.isArray(data)
     ? { ...data }
     : { $schema: "https://opencode.ai/config.json" };
@@ -68,15 +70,13 @@ async function ensureOpencodeConfig(workspaceRoot: string): Promise<void> {
     next.default_agent = "openwork";
   }
 
-  await writeJsoncFile(path, next);
+  await writeJsoncFile(path, next, { root: workspaceRoot });
 }
 
 async function ensureOpenworkAgent(workspaceRoot: string): Promise<void> {
-  const agentsDir = join(workspaceRoot, ".opencode", "agents");
-  const agentPath = join(agentsDir, "openwork.md");
-  if (await exists(agentPath)) return;
-  await ensureDir(agentsDir);
-  await writeFile(agentPath, OPENWORK_AGENT.endsWith("\n") ? OPENWORK_AGENT : `${OPENWORK_AGENT}\n`, "utf8");
+  const agentPath = join(workspaceRoot, ".opencode", "agents", "openwork.md");
+  if (await workspaceEntryStats(workspaceRoot, agentPath)) return;
+  await writeWorkspaceFile(workspaceRoot, agentPath, OPENWORK_AGENT.endsWith("\n") ? OPENWORK_AGENT : `${OPENWORK_AGENT}\n`);
 }
 
 export async function ensureWorkspaceFiles(workspaceRoot: string, presetInput: string): Promise<void> {
@@ -90,7 +90,14 @@ export async function ensureWorkspaceFiles(workspaceRoot: string, presetInput: s
   await ensureWorkspaceOpenworkConfig(workspaceRoot, preset);
 }
 
-export async function readRawOpencodeConfig(path: string): Promise<{ exists: boolean; content: string | null }> {
+export async function readRawOpencodeConfig(
+  path: string,
+  workspaceRoot?: string,
+): Promise<{ exists: boolean; content: string | null }> {
+  if (workspaceRoot) {
+    const content = await readWorkspaceText(workspaceRoot, path);
+    return content === null ? { exists: false, content: null } : { exists: true, content };
+  }
   const hasFile = await exists(path);
   if (!hasFile) {
     return { exists: false, content: null };
