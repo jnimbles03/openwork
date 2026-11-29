@@ -1641,10 +1641,7 @@ export async function startBridge(config: Config, logger: Logger, reporter?: Bri
     text: string,
     options: { kind?: OutboundKind; display?: boolean } = {},
   ) {
-    const parts: OutboundMessagePart[] =
-      text.startsWith("FILE:") && text.substring(5).trim()
-        ? [{ type: "file", filePath: text.substring(5).trim() }]
-        : [{ type: "text", text }];
+    const parts: OutboundMessagePart[] = [{ type: "text", text }];
     const delivery = await deliverParts(channel, identityId, peerId, parts, options);
     if (delivery.sentParts < delivery.attemptedParts) {
       const message = delivery.partResults.find((part) => !part.sent)?.error || "Failed to send message";
