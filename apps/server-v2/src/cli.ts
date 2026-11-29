@@ -10,6 +10,9 @@ function printHelp() {
     "  --port <port>   Port to bind. Defaults to 3100.",
     "  --help          Show this help text.",
     "",
+    "Requests whose Host header is not an IP address, localhost, or the bind host are rejected.",
+    "Set OPENWORK_SERVER_V2_ALLOWED_HOSTS to a comma-separated list to allow additional host names.",
+    "",
   ].join("\n"));
 }
 

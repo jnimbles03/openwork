@@ -35,6 +35,11 @@ export const databaseStatusSchema = z.object({
   workingDirectory: z.string(),
 }).meta({ ref: "OpenWorkServerV2DatabaseStatus" });
 
+export const databaseHealthSchema = databaseStatusSchema.pick({
+  kind: true,
+  status: true,
+}).meta({ ref: "OpenWorkServerV2DatabaseHealth" });
+
 export const importSourceReportSchema = z.object({
   details: jsonObjectSchema,
   sourcePath: z.string().nullable(),
@@ -89,7 +94,7 @@ export const healthDataSchema = z.object({
   status: z.literal("ok"),
   startedAt: isoTimestampSchema,
   uptimeMs: z.number().int().nonnegative(),
-  database: databaseStatusSchema,
+  database: databaseHealthSchema,
 }).meta({ ref: "OpenWorkServerV2HealthData" });
 
 export const runtimeInfoSchema = z.object({

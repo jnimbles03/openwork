@@ -150,7 +150,7 @@ export function registerSystemRoutes(app: ServerV2App, dependencies: AppDependen
     describeRoute({
       tags: ["System"],
       summary: "Check Server V2 health",
-      description: "Returns a lightweight health response for the standalone Server V2 process.",
+      description: "Returns a lightweight, unauthenticated liveness response for the standalone Server V2 process. Database location and registry counts are only exposed on authenticated routes such as /system/status.",
       responses: withCommonErrorResponses({
         200: jsonResponse("Server health returned successfully.", healthResponseSchema),
       }),
