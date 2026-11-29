@@ -61,6 +61,24 @@ function normalizeUrl(value: unknown) {
   }
 }
 
+const CLOUD_SIGNIN_HOSTS = new Set(["app.openworklabs.com", "app.openwork.software"]);
+
+// Validation sends the stored cloud bearer token to this URL, so only exact OpenWork Cloud hosts are
+// accepted; IP literals, alternate encodings, userinfo, custom ports, and other hosts never match.
+function resolveCloudSigninBaseUrl(value: unknown) {
+  const normalized = normalizeUrl(value);
+  if (!normalized) {
+    return null;
+  }
+  const url = new URL(normalized);
+  if (url.protocol !== "https:" || url.username || url.password || url.port || !CLOUD_SIGNIN_HOSTS.has(url.hostname)) {
+    return null;
+  }
+  url.search = "";
+  url.hash = "";
+  return url;
+}
+
 function readRecord(value: unknown): Record<string, unknown> | null {
   return value && typeof value === "object" && !Array.isArray(value) ? { ...(value as Record<string, unknown>) } : null;
 }
@@ -1134,13 +1152,13 @@ export function createManagedResourceService(input: {
       orgId?: string | null;
       userId?: string | null;
     }) {
-      const cloudBaseUrl = normalizeUrl(payload.cloudBaseUrl);
+      const cloudBaseUrl = resolveCloudSigninBaseUrl(payload.cloudBaseUrl);
       if (!cloudBaseUrl) {
-        throw new RouteError(400, "invalid_request", "cloudBaseUrl must be a valid http(s) URL.");
+        throw new RouteError(400, "invalid_request", "cloudBaseUrl must be an https OpenWork Cloud URL.");
       }
       return input.repositories.cloudSignin.upsert({
         auth: payload.auth ?? null,
-        cloudBaseUrl,
+        cloudBaseUrl: cloudBaseUrl.toString().replace(/\/+$/, ""),
         id: input.repositories.cloudSignin.getPrimary()?.id ?? `cloud_${input.serverId}`,
         lastValidatedAt: null,
         metadata: payload.metadata ?? null,
@@ -1155,17 +1173,26 @@ export function createManagedResourceService(input: {
       if (!current) {
         throw new RouteError(404, "not_found", "Cloud signin is not configured.");
       }
+      const cloudBaseUrl = resolveCloudSigninBaseUrl(current.cloudBaseUrl);
+      if (!cloudBaseUrl) {
+        throw new RouteError(400, "invalid_request", "Stored cloudBaseUrl is not an https OpenWork Cloud URL.");
+      }
       const auth = asObject(current.auth);
       const token = typeof auth.authToken === "string" ? auth.authToken.trim() : typeof auth.token === "string" ? auth.token.trim() : "";
       if (!token) {
         throw new RouteError(400, "invalid_request", "Cloud signin does not include an auth token.");
       }
-      const response = await fetch(`${current.cloudBaseUrl.replace(/\/+$/, "")}/v1/me`, {
+      cloudBaseUrl.pathname = `${cloudBaseUrl.pathname.replace(/\/+$/, "")}/v1/me`;
+      const response = await fetch(cloudBaseUrl, {
         headers: {
           Accept: "application/json",
           Authorization: `Bearer ${token}`,
         },
+        redirect: "manual",
       });
+      if (response.status >= 300 && response.status < 400) {
+        throw new RouteError(502, "bad_gateway", "Cloud validation redirects are not allowed.");
+      }
       if (!response.ok) {
         throw new RouteError(502, "bad_gateway", `Cloud validation failed (${response.status}).`);
       }
