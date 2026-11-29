@@ -8,13 +8,67 @@ import { exists } from "./utils.js";
 import { validateSkillName } from "./validators.js";
 import { projectSkillsDir } from "./workspace-files.js";
 
-type HubRepo = { owner: string; repo: string; ref: string };
+export type HubRepo = Readonly<{ owner: string; repo: string; ref: string }>;
 
-const DEFAULT_HUB_REPO: HubRepo = {
+export const DEFAULT_HUB_REPO: HubRepo = Object.freeze({
   owner: "different-ai",
   repo: "openwork-hub",
   ref: "main",
-};
+});
+
+const HUB_OWNER_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+const HUB_REPO_NAME_PATTERN = /^[A-Za-z0-9._-]{1,100}$/;
+const HUB_REF_PATTERN = /^[A-Za-z0-9._-][A-Za-z0-9._/-]{0,254}$/;
+
+export type HubRepoSelection = Readonly<{ repo: HubRepo; pinned: boolean }>;
+
+export function formatHubRepo(repo: HubRepo) {
+  return `${repo.owner}/${repo.repo}@${repo.ref}`;
+}
+
+/**
+ * Resolves the repository a hub install request targets. Values are compared
+ * verbatim (no trimming or case folding) so anything other than the pinned hub
+ * is reported as a custom repository.
+ */
+export function resolveHubRepoSelection(input: unknown): HubRepoSelection {
+  if (input === undefined || input === null) {
+    return Object.freeze({ repo: DEFAULT_HUB_REPO, pinned: true });
+  }
+  if (typeof input !== "object" || Array.isArray(input)) {
+    throw new ApiError(400, "invalid_hub_repo", "Hub repo must be an object");
+  }
+  const payload = input as Record<string, unknown>;
+  const pick = (key: keyof HubRepo): string => {
+    const value = payload[key];
+    if (value === undefined || value === null) return DEFAULT_HUB_REPO[key];
+    if (typeof value !== "string") {
+      throw new ApiError(400, "invalid_hub_repo", `Hub repo ${key} must be a string`);
+    }
+    return value;
+  };
+  const repo: HubRepo = Object.freeze({ owner: pick("owner"), repo: pick("repo"), ref: pick("ref") });
+
+  if (
+    repo.owner === DEFAULT_HUB_REPO.owner &&
+    repo.repo === DEFAULT_HUB_REPO.repo &&
+    repo.ref === DEFAULT_HUB_REPO.ref
+  ) {
+    return Object.freeze({ repo: DEFAULT_HUB_REPO, pinned: true });
+  }
+
+  if (
+    !HUB_OWNER_PATTERN.test(repo.owner) ||
+    !HUB_REPO_NAME_PATTERN.test(repo.repo) ||
+    repo.repo === "." ||
+    repo.repo === ".." ||
+    !HUB_REF_PATTERN.test(repo.ref) ||
+    repo.ref.includes("..")
+  ) {
+    throw new ApiError(400, "invalid_hub_repo", "Invalid hub repo owner, name, or ref");
+  }
+  return Object.freeze({ repo, pinned: false });
+}
 
 const CATALOG_TTL_MS = 5 * 60 * 1000;
 const cachedCatalogByRepo = new Map<string, { at: number; items: HubSkillItem[] }>();
@@ -181,24 +235,17 @@ function resolveSafeChild(baseDir: string, child: string): string {
 
 export async function installHubSkill(
   workspaceRoot: string,
-  input: { name: string; overwrite?: boolean; repo?: Partial<HubRepo> },
+  input: { name: string; overwrite?: boolean; repo: HubRepo },
 ): Promise<{ name: string; path: string; action: "added" | "updated"; written: number; skipped: number }> {
   const name = input.name.trim();
   validateSkillName(name);
   const overwrite = Boolean(input.overwrite);
-
-  const repo: HubRepo = {
-    owner: input.repo?.owner?.trim() || DEFAULT_HUB_REPO.owner,
-    repo: input.repo?.repo?.trim() || DEFAULT_HUB_REPO.repo,
-    ref: input.repo?.ref?.trim() || DEFAULT_HUB_REPO.ref,
-  };
+  const repo = input.repo;
 
   const prefix = `skills/${name}/`;
   const baseDir = join(projectSkillsDir(workspaceRoot), name);
   const skillMdPath = join(baseDir, "SKILL.md");
   const existedBefore = await exists(skillMdPath);
-
-  await mkdir(baseDir, { recursive: true });
 
   const tree = await fetchJson(`${hubApiBase(repo)}/git/trees/${encodeURIComponent(repo.ref)}?recursive=1`);
   const entries: HubTreeEntry[] = Array.isArray(tree?.tree) ? tree.tree : [];
@@ -212,6 +259,8 @@ export async function installHubSkill(
   if (!files.length) {
     throw new ApiError(404, "hub_skill_not_found", `Hub skill not found: ${name}`);
   }
+
+  await mkdir(baseDir, { recursive: true });
 
   let written = 0;
   let skipped = 0;
