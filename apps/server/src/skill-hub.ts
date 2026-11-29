@@ -1,12 +1,11 @@
-import { chmod, mkdir, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 import type { HubSkillItem } from "./types.js";
 import { ApiError } from "./errors.js";
 import { parseFrontmatter } from "./frontmatter.js";
-import { exists } from "./utils.js";
 import { validateSkillName } from "./validators.js";
 import { projectSkillsDir } from "./workspace-files.js";
+import { makeWorkspaceDirectory, workspaceEntryStats, writeWorkspaceFile } from "./workspace-fs.js";
 
 type HubRepo = { owner: string; repo: string; ref: string };
 
@@ -196,9 +195,9 @@ export async function installHubSkill(
   const prefix = `skills/${name}/`;
   const baseDir = join(projectSkillsDir(workspaceRoot), name);
   const skillMdPath = join(baseDir, "SKILL.md");
-  const existedBefore = await exists(skillMdPath);
+  const existedBefore = Boolean(await workspaceEntryStats(workspaceRoot, skillMdPath));
 
-  await mkdir(baseDir, { recursive: true });
+  await makeWorkspaceDirectory(workspaceRoot, baseDir);
 
   const tree = await fetchJson(`${hubApiBase(repo)}/git/trees/${encodeURIComponent(repo.ref)}?recursive=1`);
   const entries: HubTreeEntry[] = Array.isArray(tree?.tree) ? tree.tree : [];
@@ -224,12 +223,11 @@ export async function installHubSkill(
     }
 
     const destPath = resolveSafeChild(baseDir, rel);
-    if (!overwrite && (await exists(destPath))) {
+    if (!overwrite && (await workspaceEntryStats(workspaceRoot, destPath))) {
       skipped += 1;
       continue;
     }
 
-    await mkdir(dirname(destPath), { recursive: true });
     const res = await fetch(`${rawBase}/${file.path}`, {
       headers: { "User-Agent": "openwork-server" },
     });
@@ -238,18 +236,13 @@ export async function installHubSkill(
       throw new ApiError(502, "hub_fetch_failed", `Failed to fetch hub file (${res.status}): ${text || file.path}`);
     }
     const buf = new Uint8Array(await res.arrayBuffer());
-    await writeFile(destPath, buf);
-
-    // Best-effort executable bit.
-    if (file.mode === "100755") {
-      await chmod(destPath, 0o755).catch(() => undefined);
-    }
+    await writeWorkspaceFile(workspaceRoot, destPath, buf, file.mode === "100755" ? { mode: 0o755 } : undefined);
 
     written += 1;
   }
 
   // Ensure the canonical entrypoint exists.
-  if (!(await exists(skillMdPath))) {
+  if (!(await workspaceEntryStats(workspaceRoot, skillMdPath))) {
     throw new ApiError(502, "hub_install_failed", `Hub skill install failed (missing SKILL.md): ${name}`);
   }
 

@@ -8,6 +8,7 @@ import type { ServerWorkingDirectory } from "../database/working-directory.js";
 import type { ConfigMaterializationService } from "./config-materialization-service.js";
 import type { WorkspaceFileService } from "./workspace-file-service.js";
 import { RouteError } from "../http.js";
+import { readWorkspaceDirectory, readWorkspaceText, removeWorkspaceEntry, writeWorkspaceFile } from "./workspace-fs.js";
 
 const DEFAULT_HUB_REPO = {
   owner: "different-ai",
@@ -21,6 +22,7 @@ const RESERVED_PORTABLE_SEGMENTS = new Set([".DS_Store", "Thumbs.db", "node_modu
 const SKILL_NAME_REGEX = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const COMMAND_NAME_REGEX = /^[A-Za-z0-9_-]+$/;
 const MCP_NAME_REGEX = /^[A-Za-z0-9_-]+$/;
+const WORKSPACE_COMMAND_DIR = ".opencode/commands";
 
 type ManagedKind = "mcps" | "plugins" | "providerConfigs" | "skills";
 type ManagedSummary = ManagedConfigRecord & { workspaceIds: string[] };
@@ -187,19 +189,27 @@ function isAllowedPortableFilePath(input: unknown) {
   return true;
 }
 
-function resolveSafeChild(baseDir: string, child: string) {
-  const base = path.resolve(baseDir);
-  const target = path.resolve(baseDir, child);
-  if (target !== base && !target.startsWith(base + path.sep)) {
-    throw new RouteError(400, "invalid_request", "Invalid file path.");
+function readContainedText(workspaceRoot: string, relativePath: string) {
+  try {
+    return readWorkspaceText(workspaceRoot, relativePath);
+  } catch (error) {
+    if (error instanceof RouteError) return null;
+    throw error;
   }
-  return target;
+}
+
+function listContainedDirectory(workspaceRoot: string, relativePath: string) {
+  try {
+    return readWorkspaceDirectory(workspaceRoot, relativePath);
+  } catch (error) {
+    if (error instanceof RouteError) return null;
+    throw error;
+  }
 }
 
 function listPortableFiles(workspaceRoot: string): PortableFile[] {
-  const root = path.resolve(workspaceRoot);
-  const portableRoot = path.join(root, ".opencode");
-  if (!fs.existsSync(portableRoot)) {
+  const listing = listContainedDirectory(workspaceRoot, ".opencode");
+  if (!listing) {
     return [];
   }
 
@@ -214,15 +224,19 @@ function listPortableFiles(workspaceRoot: string): PortableFile[] {
       if (!entry.isFile()) {
         continue;
       }
-      const relativePath = normalizePortablePath(absolutePath.slice(root.length + 1));
+      const relativePath = normalizePortablePath(`.opencode/${path.relative(listing.path, absolutePath)}`);
       if (!isAllowedPortableFilePath(relativePath)) {
         continue;
       }
-      output.push({ content: fs.readFileSync(absolutePath, "utf8"), path: relativePath });
+      const content = readContainedText(workspaceRoot, relativePath);
+      if (content === null) {
+        continue;
+      }
+      output.push({ content, path: relativePath });
     }
   };
 
-  walk(portableRoot);
+  walk(listing.path);
   output.sort((left, right) => left.path.localeCompare(right.path));
   return output;
 }
@@ -231,7 +245,6 @@ function writePortableFiles(workspaceRoot: string, files: unknown, options?: { r
   if (!Array.isArray(files) || files.length === 0) {
     return [] as PortableFile[];
   }
-  const root = path.resolve(workspaceRoot);
   const planned = files.map((entry) => {
     if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
       throw new RouteError(400, "invalid_request", "Portable files must be objects with path and content.");
@@ -242,7 +255,6 @@ function writePortableFiles(workspaceRoot: string, files: unknown, options?: { r
       throw new RouteError(400, "invalid_request", `Portable file path is not allowed: ${filePath}`);
     }
     return {
-      absolutePath: resolveSafeChild(root, filePath),
       content: typeof record.content === "string" ? record.content : String(record.content ?? ""),
       path: filePath,
     };
@@ -250,16 +262,14 @@ function writePortableFiles(workspaceRoot: string, files: unknown, options?: { r
 
   if (options?.replace) {
     for (const existing of listPortableFiles(workspaceRoot)) {
-      fs.rmSync(path.join(root, existing.path), { force: true });
+      removeWorkspaceEntry(workspaceRoot, existing.path);
     }
   }
 
-  for (const file of planned) {
-    fs.mkdirSync(path.dirname(file.absolutePath), { recursive: true });
-    fs.writeFileSync(file.absolutePath, file.content, "utf8");
-  }
-
-  return planned;
+  return planned.map((file) => ({
+    ...file,
+    absolutePath: writeWorkspaceFile(workspaceRoot, file.path, file.content).path,
+  }));
 }
 
 function sanitizePortableOpencodeConfig(opencode: Record<string, unknown> | null | undefined) {
@@ -639,17 +649,20 @@ export function createManagedResourceService(input: {
 
   function listWorkspaceCommands(workspace: WorkspaceRecord) {
     ensureWorkspaceMutable(workspace);
-    const directory = workspaceCommandDir(workspace);
-    if (!fs.existsSync(directory)) {
+    const workspaceRoot = workspace.dataDir!.trim();
+    const listing = listContainedDirectory(workspaceRoot, WORKSPACE_COMMAND_DIR);
+    if (!listing) {
       return [] as Array<{ description?: string; name: string; template: string }>;
     }
     const items: Array<{ description?: string; name: string; template: string }> = [];
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    for (const entry of listing.entries) {
       if (!entry.isFile() || !entry.name.endsWith(".md")) {
         continue;
       }
-      const filePath = path.join(directory, entry.name);
-      const content = fs.readFileSync(filePath, "utf8");
+      const content = readContainedText(workspaceRoot, `${WORKSPACE_COMMAND_DIR}/${entry.name}`);
+      if (content === null) {
+        continue;
+      }
       const parsed = parseFrontmatter(content);
       const name = typeof parsed.data.name === "string" ? parsed.data.name : entry.name.replace(/\.md$/, "");
       if (!COMMAND_NAME_REGEX.test(name)) {
@@ -671,17 +684,14 @@ export function createManagedResourceService(input: {
     if (!payload.template.trim()) {
       throw new RouteError(400, "invalid_request", "Command template is required.");
     }
-    const directory = workspaceCommandDir(workspace);
-    fs.mkdirSync(directory, { recursive: true });
-    const filePath = path.join(directory, `${payload.name}.md`);
     const content = `${buildFrontmatter({ description: payload.description, name: payload.name })}\n${payload.template.trim()}\n`;
-    fs.writeFileSync(filePath, content, "utf8");
-    return filePath;
+    writeWorkspaceFile(workspace.dataDir!.trim(), `${WORKSPACE_COMMAND_DIR}/${payload.name}.md`, content);
+    return path.join(workspaceCommandDir(workspace), `${payload.name}.md`);
   }
 
   function clearWorkspaceCommands(workspace: WorkspaceRecord) {
     ensureWorkspaceMutable(workspace);
-    fs.rmSync(workspaceCommandDir(workspace), { force: true, recursive: true });
+    removeWorkspaceEntry(workspace.dataDir!.trim(), WORKSPACE_COMMAND_DIR, { recursive: true });
   }
 
   function summaryForKind(kind: ManagedKind, item: ManagedConfigRecord): ManagedSummary {

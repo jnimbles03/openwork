@@ -1,13 +1,15 @@
-import { existsSync } from "node:fs";
-import { readFile, writeFile, rm, readdir, rename, stat, appendFile, mkdir } from "node:fs/promises";
+import { existsSync, type Stats } from "node:fs";
+import { readFile, writeFile, rm, readdir, rename, stat, lstat, appendFile, mkdir } from "node:fs/promises";
+import type { FileHandle } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { Readable } from "node:stream";
 import type { ApprovalRequest, Capabilities, ServerConfig, WorkspaceInfo, Actor, ReloadReason, ReloadTrigger, TokenScope } from "./types.js";
 import { ApprovalService } from "./approvals.js";
 import { addPlugin, listPlugins, normalizePluginSpec, removePlugin } from "./plugins.js";
 import { sanitizePortableOpencodeConfig } from "./portable-opencode.js";
 import { addMcp, listMcp, removeMcp, setMcpEnabled } from "./mcp.js";
-import { deleteSkill, listSkills, upsertSkill } from "./skills.js";
+import { deleteSkill, listSkillEntries, listSkills, upsertSkill } from "./skills.js";
 import { installHubSkill, listHubSkills } from "./skill-hub.js";
 import { deleteCommand, listCommands, repairCommands, upsertCommand } from "./commands.js";
 import { ApiError, formatError } from "./errors.js";
@@ -18,6 +20,18 @@ import { startReloadWatchers } from "./reload-watcher.js";
 import { parseFrontmatter } from "./frontmatter.js";
 import { opencodeConfigPath, openworkConfigPath, projectCommandsDir, projectSkillsDir } from "./workspace-files.js";
 import { ensureDir, exists, hashToken, shortId } from "./utils.js";
+import {
+  makeWorkspaceDirectory,
+  openWorkspaceFile,
+  readWorkspaceDirectory,
+  readWorkspaceFile,
+  readWorkspaceText,
+  removeWorkspaceEntry,
+  renameWorkspaceEntry,
+  resolveWorkspaceTarget,
+  writeWorkspaceFile,
+  type WorkspaceTarget,
+} from "./workspace-fs.js";
 import { workspaceIdForPath } from "./workspaces.js";
 import { ensureWorkspaceFiles, readRawOpencodeConfig } from "./workspace-init.js";
 import { sanitizeCommandName, validateMcpName } from "./validators.js";
@@ -700,13 +714,8 @@ function resolveBrowserProvider(): Capabilities["toolProviders"]["browser"] {
   return { enabled: false, placement: "external", mode: "none" };
 }
 
-function resolveInboxDir(workspaceRoot: string): string {
-  return join(workspaceRoot, ".opencode", "openwork", "inbox");
-}
-
-function resolveOutboxDir(workspaceRoot: string): string {
-  return join(workspaceRoot, ".opencode", "openwork", "outbox");
-}
+const INBOX_DIR = ".opencode/openwork/inbox";
+const OUTBOX_DIR = ".opencode/openwork/outbox";
 
 export function normalizeWorkspaceRelativePath(input: string, options: { allowSubdirs: boolean }): string {
   const raw = String(input ?? "").trim();
@@ -741,18 +750,6 @@ export function normalizeWorkspaceRelativePath(input: string, options: { allowSu
   return parts.join("/");
 }
 
-function resolveSafeChildPath(root: string, child: string): string {
-  const rootResolved = resolve(root);
-  const candidate = resolve(rootResolved, child);
-  if (candidate === rootResolved) {
-    throw new ApiError(400, "invalid_path", "Path must point to a file");
-  }
-  if (!candidate.startsWith(rootResolved + sep)) {
-    throw new ApiError(400, "invalid_path", "Path traversal is not allowed");
-  }
-  return candidate;
-}
-
 function encodeArtifactId(path: string): string {
   return Buffer.from(path, "utf8").toString("base64url");
 }
@@ -782,9 +779,13 @@ function decodeInboxId(id: string): string {
   }
 }
 
-async function listArtifacts(outboxRoot: string): Promise<Array<{ id: string; path: string; size: number; updatedAt: number }>> {
-  const rootResolved = resolve(outboxRoot);
-  if (!(await exists(rootResolved))) return [];
+async function listArtifacts(
+  workspaceRoot: string,
+  relativeDir: string,
+): Promise<Array<{ id: string; path: string; size: number; updatedAt: number }>> {
+  const listing = await readWorkspaceDirectory(workspaceRoot, relativeDir).catch(() => null);
+  if (!listing) return [];
+  const rootResolved = listing.path;
 
   const items: Array<{ id: string; path: string; size: number; updatedAt: number }> = [];
   const walk = async (dir: string) => {
@@ -797,7 +798,8 @@ async function listArtifacts(outboxRoot: string): Promise<Array<{ id: string; pa
       }
       if (!entry.isFile()) continue;
       const rel = normalizeWorkspaceRelativePath(relative(rootResolved, abs), { allowSubdirs: true });
-      const info = await stat(abs);
+      const info = await lstat(abs);
+      if (!info.isFile()) continue;
       items.push({
         id: encodeArtifactId(rel),
         path: rel,
@@ -817,8 +819,17 @@ async function listArtifacts(outboxRoot: string): Promise<Array<{ id: string; pa
   return items;
 }
 
-async function listInbox(inboxRoot: string): Promise<Array<{ id: string; path: string; size: number; updatedAt: number; name: string }>> {
-  const items = await listArtifacts(inboxRoot);
+function fileDownloadResponse(opened: { stats: Stats; handle: FileHandle }, filename: string): Response {
+  const headers = new Headers();
+  headers.set("Content-Type", "application/octet-stream");
+  headers.set("Content-Length", String(opened.stats.size));
+  headers.set("Content-Disposition", `attachment; filename="${filename}"`);
+  const body = Readable.toWeb(opened.handle.createReadStream()) as unknown as ReadableStream;
+  return new Response(body, { status: 200, headers });
+}
+
+async function listInbox(workspaceRoot: string): Promise<Array<{ id: string; path: string; size: number; updatedAt: number; name: string }>> {
+  const items = await listArtifacts(workspaceRoot, INBOX_DIR);
   return items.map((item) => ({
     ...item,
     id: encodeInboxId(item.path),
@@ -1509,7 +1520,7 @@ function createRoutes(
     const workspace = await resolveWorkspace(config, ctx.params.id);
     const scope = normalizeOpencodeScope(ctx.url.searchParams.get("scope"));
     const configPath = resolveOpencodeConfigFilePath(scope, workspace.path);
-    const result = await readRawOpencodeConfig(configPath);
+    const result = await readRawOpencodeConfig(configPath, scope === "project" ? workspace.path : undefined);
     return jsonResponse({ path: configPath, exists: result.exists, content: result.content });
   });
 
@@ -1525,15 +1536,21 @@ function createRoutes(
     }
 
     const configPath = resolveOpencodeConfigFilePath(scope, workspace.path);
+    const projectTarget = scope === "project" ? await resolveWorkspaceTarget(workspace.path, configPath) : null;
     await requireApproval(ctx, {
       workspaceId: workspace.id,
       action: scope === "global" ? "config.global.write" : "config.write",
       summary: `Write ${scope} OpenCode config`,
-      paths: [configPath],
+      paths: [projectTarget?.path ?? configPath],
     });
 
-    await ensureDir(dirname(configPath));
-    await writeFile(configPath, content.endsWith("\n") ? content : `${content}\n`, "utf8");
+    const nextContent = content.endsWith("\n") ? content : `${content}\n`;
+    if (projectTarget) {
+      await writeWorkspaceFile(workspace.path, configPath, nextContent, { expected: projectTarget });
+    } else {
+      await ensureDir(dirname(configPath));
+      await writeFile(configPath, nextContent, "utf8");
+    }
 
     await recordAudit(workspace.path, {
       id: shortId(),
@@ -1654,7 +1671,7 @@ function createRoutes(
       const { permission, ...topLevelUpdates } = nextOpencode;
 
       if (Object.keys(topLevelUpdates).length) {
-        await updateJsoncTopLevel(configPath, topLevelUpdates);
+        await updateJsoncTopLevel(configPath, topLevelUpdates, { root: workspace.path });
       }
 
       const permissionUpdate = ensurePlainObject(permission);
@@ -1669,9 +1686,11 @@ function createRoutes(
             (existingPermissionKeys.length === 1 && Object.prototype.hasOwnProperty.call(existingPermission, "external_directory")));
 
         if (removePermissionParent) {
-          await updateJsoncPath(configPath, ["permission"], undefined);
+          await updateJsoncPath(configPath, ["permission"], undefined, { root: workspace.path });
         } else {
-          await updateJsoncPath(configPath, ["permission", "external_directory"], nextExternalDirectory);
+          await updateJsoncPath(configPath, ["permission", "external_directory"], nextExternalDirectory, {
+            root: workspace.path,
+          });
         }
       }
     }
@@ -1728,8 +1747,7 @@ function createRoutes(
     if (!resolveInboxEnabled()) {
       return jsonResponse({ items: [] });
     }
-    const inboxRoot = resolveInboxDir(workspace.path);
-    const items = await listInbox(inboxRoot);
+    const items = await listInbox(workspace.path);
     return jsonResponse({ items });
   });
 
@@ -1738,22 +1756,12 @@ function createRoutes(
     if (!resolveInboxEnabled()) {
       throw new ApiError(404, "inbox_disabled", "Workspace inbox is disabled");
     }
-    const inboxRoot = resolveInboxDir(workspace.path);
     const relativePath = decodeInboxId(ctx.params.inboxId);
-    const absPath = resolveSafeChildPath(inboxRoot, relativePath);
-    if (!(await exists(absPath))) {
+    const opened = await openWorkspaceFile(workspace.path, `${INBOX_DIR}/${relativePath}`);
+    if (!opened) {
       throw new ApiError(404, "inbox_item_not_found", "Inbox item not found");
     }
-    const info = await stat(absPath);
-    if (!info.isFile()) {
-      throw new ApiError(404, "inbox_item_not_found", "Inbox item not found");
-    }
-
-    const headers = new Headers();
-    headers.set("Content-Type", "application/octet-stream");
-    headers.set("Content-Length", String(info.size));
-    headers.set("Content-Disposition", `attachment; filename=\"${basename(relativePath)}\"`);
-    return new Response((Bun as any).file(absPath), { status: 200, headers });
+    return fileDownloadResponse(opened, basename(relativePath));
   });
 
   addRoute(routes, "POST", "/workspace/:id/inbox", "client", async (ctx) => {
@@ -1779,8 +1787,7 @@ function createRoutes(
     const requestedPath = queryPath || formPath || file.name;
 
     const relativePath = normalizeWorkspaceRelativePath(requestedPath, { allowSubdirs: true });
-    const inboxRoot = resolveInboxDir(workspace.path);
-    const dest = resolveSafeChildPath(inboxRoot, relativePath);
+    const target = await resolveWorkspaceTarget(workspace.path, `${INBOX_DIR}/${relativePath}`);
     const maxBytes = resolveInboxMaxBytes();
     if (file.size > maxBytes) {
       throw new ApiError(413, "file_too_large", "File exceeds upload limit", { maxBytes, size: file.size });
@@ -1790,21 +1797,18 @@ function createRoutes(
       workspaceId: workspace.id,
       action: "workspace.inbox.upload",
       summary: `Upload ${relativePath} to inbox`,
-      paths: [dest],
+      paths: [target.path],
     });
 
-    await ensureDir(dirname(dest));
     const bytes = Buffer.from(await file.arrayBuffer());
-    const tmp = `${dest}.tmp-${shortId()}`;
-    await writeFile(tmp, bytes);
-    await rename(tmp, dest);
+    const written = await writeWorkspaceFile(workspace.path, target.relativePath, bytes, { expected: target });
 
     await recordAudit(workspace.path, {
       id: shortId(),
       workspaceId: workspace.id,
       actor: ctx.actor ?? { type: "remote" },
       action: "workspace.inbox.upload",
-      target: dest,
+      target: written.path,
       summary: `Uploaded ${relativePath} to inbox`,
       timestamp: Date.now(),
     });
@@ -1817,8 +1821,7 @@ function createRoutes(
     if (!resolveOutboxEnabled()) {
       return jsonResponse({ items: [] });
     }
-    const outboxRoot = resolveOutboxDir(workspace.path);
-    const items = await listArtifacts(outboxRoot);
+    const items = await listArtifacts(workspace.path, OUTBOX_DIR);
     return jsonResponse({ items });
   });
 
@@ -1827,22 +1830,12 @@ function createRoutes(
     if (!resolveOutboxEnabled()) {
       throw new ApiError(404, "outbox_disabled", "Workspace outbox is disabled");
     }
-    const outboxRoot = resolveOutboxDir(workspace.path);
     const relativePath = decodeArtifactId(ctx.params.artifactId);
-    const absPath = resolveSafeChildPath(outboxRoot, relativePath);
-    if (!(await exists(absPath))) {
+    const opened = await openWorkspaceFile(workspace.path, `${OUTBOX_DIR}/${relativePath}`);
+    if (!opened) {
       throw new ApiError(404, "artifact_not_found", "Artifact not found");
     }
-    const info = await stat(absPath);
-    if (!info.isFile()) {
-      throw new ApiError(404, "artifact_not_found", "Artifact not found");
-    }
-
-    const headers = new Headers();
-    headers.set("Content-Type", "application/octet-stream");
-    headers.set("Content-Length", String(info.size));
-    headers.set("Content-Disposition", `attachment; filename="${basename(relativePath)}"`);
-    return new Response((Bun as any).file(absPath), { status: 200, headers });
+    return fileDownloadResponse(opened, basename(relativePath));
   });
 
   addRoute(routes, "POST", "/workspace/:id/files/sessions", "client", async (ctx) => {
@@ -1931,17 +1924,13 @@ function createRoutes(
 
     for (const relativePath of paths) {
       try {
-        const absPath = resolveSafeChildPath(workspace.path, relativePath);
-        if (!(await exists(absPath))) {
+        const file = await readWorkspaceFile(workspace.path, relativePath, { maxBytes: FILE_SESSION_MAX_FILE_BYTES });
+        if (!file) {
           items.push({ ok: false, path: relativePath, code: "file_not_found", message: "File not found" });
           continue;
         }
-        const info = await stat(absPath);
-        if (!info.isFile()) {
-          items.push({ ok: false, path: relativePath, code: "file_not_found", message: "File not found" });
-          continue;
-        }
-        if (info.size > FILE_SESSION_MAX_FILE_BYTES) {
+        const info = file.stats;
+        if (!file.bytes) {
           items.push({
             ok: false,
             path: relativePath,
@@ -1953,7 +1942,6 @@ function createRoutes(
           continue;
         }
 
-        const content = await readFile(absPath);
         items.push({
           ok: true,
           path: relativePath,
@@ -1961,7 +1949,7 @@ function createRoutes(
           bytes: info.size,
           updatedAt: info.mtimeMs,
           revision: fileRevision(info),
-          contentBase64: content.toString("base64"),
+          contentBase64: file.bytes.toString("base64"),
         });
       } catch (error) {
         const message = error instanceof ApiError ? error.message : "Unable to read file";
@@ -1987,7 +1975,7 @@ function createRoutes(
 
     const plan: Array<{
       path: string;
-      absPath: string;
+      target: WorkspaceTarget;
       bytes: Buffer;
       ifMatchRevision?: string;
       force?: boolean;
@@ -1996,7 +1984,7 @@ function createRoutes(
 
     for (const write of writes) {
       try {
-        const absPath = resolveSafeChildPath(workspace.path, write.path);
+        const target = await resolveWorkspaceTarget(workspace.path, write.path);
         const bytes = Buffer.from(write.contentBase64, "base64");
         if (bytes.byteLength > FILE_SESSION_MAX_FILE_BYTES) {
           items.push({
@@ -2010,7 +1998,7 @@ function createRoutes(
           continue;
         }
 
-        const before = (await exists(absPath)) ? await stat(absPath) : null;
+        const before = target.existing;
         if (before && !before.isFile()) {
           items.push({ ok: false, path: write.path, code: "invalid_path", message: "Path must point to a file" });
           continue;
@@ -2030,7 +2018,7 @@ function createRoutes(
 
         plan.push({
           path: write.path,
-          absPath,
+          target,
           bytes,
           beforeRevision,
           ...(write.ifMatchRevision ? { ifMatchRevision: write.ifMatchRevision } : {}),
@@ -2048,31 +2036,38 @@ function createRoutes(
         workspaceId: workspace.id,
         action: "workspace.files.session.write",
         summary: `Write ${plan.length} file(s) via file session`,
-        paths: plan.map((item) => item.absPath),
+        paths: plan.map((item) => item.target.path),
       });
     }
 
     for (const entry of plan) {
       try {
-        const before = (await exists(entry.absPath)) ? await stat(entry.absPath) : null;
-        const currentRevision = before ? fileRevision(before) : null;
-        if (!entry.force && entry.ifMatchRevision && currentRevision !== entry.ifMatchRevision) {
+        let conflictRevision: string | null | undefined;
+        const written = await writeWorkspaceFile(workspace.path, entry.path, entry.bytes, {
+          expected: entry.target,
+          precondition: (current) => {
+            const currentRevision = current ? fileRevision(current) : null;
+            if (!entry.force && entry.ifMatchRevision && currentRevision !== entry.ifMatchRevision) {
+              conflictRevision = currentRevision;
+              throw new ApiError(409, "conflict", "File changed before write could be applied");
+            }
+          },
+        }).catch((error) => {
+          if (conflictRevision !== undefined) return null;
+          throw error;
+        });
+        if (!written) {
           items.push({
             ok: false,
             path: entry.path,
             code: "conflict",
             message: "File changed before write could be applied",
             expectedRevision: entry.ifMatchRevision,
-            currentRevision,
+            currentRevision: conflictRevision,
           });
           continue;
         }
-
-        await ensureDir(dirname(entry.absPath));
-        const tmp = `${entry.absPath}.tmp-${shortId()}`;
-        await writeFile(tmp, entry.bytes);
-        await rename(tmp, entry.absPath);
-        const after = await stat(entry.absPath);
+        const after = written.stats;
         const revision = fileRevision(after);
 
         recordWorkspaceFileEvent(workspace.id, { type: "write", path: entry.path, revision });
@@ -2082,7 +2077,7 @@ function createRoutes(
           workspaceId: workspace.id,
           actor: ctx.actor ?? { type: "remote" },
           action: "workspace.files.session.write",
-          target: entry.absPath,
+          target: written.path,
           summary: `Wrote ${entry.path} via file session`,
           timestamp: Date.now(),
         });
@@ -2126,16 +2121,22 @@ function createRoutes(
 
     const items: Array<Record<string, unknown>> = [];
     const approvalPaths: string[] = [];
+    const resolveOperand = async (value: unknown) => {
+      if (typeof value !== "string" || !value.trim()) return undefined;
+      const target = await resolveWorkspaceTarget(
+        workspace.path,
+        normalizeWorkspaceRelativePath(value, { allowSubdirs: true }),
+      );
+      approvalPaths.push(target.path);
+      return target;
+    };
+    const planned: Array<{ path?: WorkspaceTarget; from?: WorkspaceTarget; to?: WorkspaceTarget }> = [];
     for (const op of operations) {
-      if (typeof op?.path === "string" && op.path.trim()) {
-        approvalPaths.push(resolveSafeChildPath(workspace.path, normalizeWorkspaceRelativePath(op.path, { allowSubdirs: true })));
-      }
-      if (typeof op?.from === "string" && op.from.trim()) {
-        approvalPaths.push(resolveSafeChildPath(workspace.path, normalizeWorkspaceRelativePath(op.from, { allowSubdirs: true })));
-      }
-      if (typeof op?.to === "string" && op.to.trim()) {
-        approvalPaths.push(resolveSafeChildPath(workspace.path, normalizeWorkspaceRelativePath(op.to, { allowSubdirs: true })));
-      }
+      planned.push({
+        path: await resolveOperand(op?.path),
+        from: await resolveOperand(op?.from),
+        to: await resolveOperand(op?.to),
+      });
     }
 
     if (approvalPaths.length) {
@@ -2147,13 +2148,13 @@ function createRoutes(
       });
     }
 
-    for (const op of operations) {
+    for (const [index, op] of operations.entries()) {
       const type = String(op.type ?? "").trim();
+      const targets = planned[index] ?? {};
       try {
         if (type === "mkdir") {
           const path = normalizeWorkspaceRelativePath(String(op.path ?? ""), { allowSubdirs: true });
-          const absPath = resolveSafeChildPath(workspace.path, path);
-          await ensureDir(absPath);
+          await makeWorkspaceDirectory(workspace.path, path, { expected: targets.path });
           recordWorkspaceFileEvent(workspace.id, { type: "mkdir", path });
           items.push({ ok: true, type, path });
           continue;
@@ -2161,12 +2162,14 @@ function createRoutes(
 
         if (type === "delete") {
           const path = normalizeWorkspaceRelativePath(String(op.path ?? ""), { allowSubdirs: true });
-          const absPath = resolveSafeChildPath(workspace.path, path);
-          if (!(await exists(absPath))) {
+          const removed = await removeWorkspaceEntry(workspace.path, path, {
+            recursive: op.recursive === true,
+            expected: targets.path,
+          });
+          if (!removed) {
             items.push({ ok: false, type, path, code: "file_not_found", message: "Path not found" });
             continue;
           }
-          await rm(absPath, { recursive: op.recursive === true, force: false });
           recordWorkspaceFileEvent(workspace.id, { type: "delete", path });
           items.push({ ok: true, type, path });
           continue;
@@ -2175,14 +2178,14 @@ function createRoutes(
         if (type === "rename") {
           const from = normalizeWorkspaceRelativePath(String(op.from ?? ""), { allowSubdirs: true });
           const to = normalizeWorkspaceRelativePath(String(op.to ?? ""), { allowSubdirs: true });
-          const fromAbs = resolveSafeChildPath(workspace.path, from);
-          const toAbs = resolveSafeChildPath(workspace.path, to);
-          if (!(await exists(fromAbs))) {
+          const renamed = await renameWorkspaceEntry(workspace.path, from, to, {
+            expectedFrom: targets.from,
+            expectedTo: targets.to,
+          });
+          if (!renamed) {
             items.push({ ok: false, type, from, to, code: "file_not_found", message: "Source path not found" });
             continue;
           }
-          await ensureDir(dirname(toAbs));
-          await rename(fromAbs, toAbs);
           recordWorkspaceFileEvent(workspace.id, { type: "rename", path: from, toPath: to });
           items.push({ ok: true, type, from, to });
           continue;
@@ -2209,21 +2212,17 @@ function createRoutes(
       throw new ApiError(400, "invalid_path", "Only markdown files are supported");
     }
 
-    const absPath = resolveSafeChildPath(workspace.path, relativePath);
-    if (!(await exists(absPath))) {
-      throw new ApiError(404, "file_not_found", "File not found");
-    }
-    const info = await stat(absPath);
-    if (!info.isFile()) {
-      throw new ApiError(404, "file_not_found", "File not found");
-    }
-
     const maxBytes = FILE_SESSION_MAX_FILE_BYTES;
-    if (info.size > maxBytes) {
+    const file = await readWorkspaceFile(workspace.path, relativePath, { maxBytes });
+    if (!file) {
+      throw new ApiError(404, "file_not_found", "File not found");
+    }
+    const info = file.stats;
+    if (!file.bytes) {
       throw new ApiError(413, "file_too_large", "File exceeds size limit", { maxBytes, size: info.size });
     }
 
-    const content = await readFile(absPath, "utf8");
+    const content = file.bytes.toString("utf8");
     return jsonResponse({ path: relativePath, content, bytes: info.size, updatedAt: info.mtimeMs });
   });
 
@@ -2256,32 +2255,33 @@ function createRoutes(
       typeof baseUpdatedAtRaw === "number" && Number.isFinite(baseUpdatedAtRaw) ? baseUpdatedAtRaw : null;
     const force = body.force === true;
 
-    const absPath = resolveSafeChildPath(workspace.path, relativePath);
-
-    const before = (await exists(absPath)) ? await stat(absPath) : null;
-    if (before && !before.isFile()) {
-      throw new ApiError(400, "invalid_path", "Path must point to a file");
-    }
-    const beforeUpdatedAt = before ? before.mtimeMs : null;
-    if (!force && beforeUpdatedAt !== null && baseUpdatedAt !== null && beforeUpdatedAt !== baseUpdatedAt) {
-      throw new ApiError(409, "conflict", "File changed since it was loaded", {
-        baseUpdatedAt,
-        currentUpdatedAt: beforeUpdatedAt,
-      });
-    }
+    const target = await resolveWorkspaceTarget(workspace.path, relativePath);
+    const ensureNotChanged = (before: Stats | null) => {
+      if (before && !before.isFile()) {
+        throw new ApiError(400, "invalid_path", "Path must point to a file");
+      }
+      const beforeUpdatedAt = before ? before.mtimeMs : null;
+      if (!force && beforeUpdatedAt !== null && baseUpdatedAt !== null && beforeUpdatedAt !== baseUpdatedAt) {
+        throw new ApiError(409, "conflict", "File changed since it was loaded", {
+          baseUpdatedAt,
+          currentUpdatedAt: beforeUpdatedAt,
+        });
+      }
+    };
+    ensureNotChanged(target.existing);
 
     await requireApproval(ctx, {
       workspaceId: workspace.id,
       action: "workspace.file.write",
       summary: `Write ${relativePath}`,
-      paths: [absPath],
+      paths: [target.path],
     });
 
-    await ensureDir(dirname(absPath));
-    const tmp = `${absPath}.tmp-${shortId()}`;
-    await writeFile(tmp, content, "utf8");
-    await rename(tmp, absPath);
-    const after = await stat(absPath);
+    const written = await writeWorkspaceFile(workspace.path, relativePath, content, {
+      expected: target,
+      precondition: ensureNotChanged,
+    });
+    const after = written.stats;
     const revision = fileRevision(after);
 
     recordWorkspaceFileEvent(workspace.id, {
@@ -2295,7 +2295,7 @@ function createRoutes(
       workspaceId: workspace.id,
       actor: ctx.actor ?? { type: "remote" },
       action: "workspace.file.write",
-      target: absPath,
+      target: written.path,
       summary: `Wrote ${relativePath}`,
       timestamp: Date.now(),
     });
@@ -2449,13 +2449,12 @@ function createRoutes(
     if (!name) {
       throw new ApiError(400, "invalid_skill_name", "Skill name is required");
     }
-    const items = await listSkills(workspace.path, includeGlobal);
-    const item = items.find((skill) => skill.name === name);
-    if (!item) {
+    const entries = await listSkillEntries(workspace.path, includeGlobal);
+    const entry = entries.find((skill) => skill.item.name === name);
+    if (!entry) {
       throw new ApiError(404, "skill_not_found", `Skill not found: ${name}`);
     }
-    const content = await readFile(item.path, "utf8");
-    return jsonResponse({ item, content });
+    return jsonResponse({ item: entry.item, content: entry.content });
   });
 
   addRoute(routes, "POST", "/workspace/:id/skills", "client", async (ctx) => {
@@ -2788,15 +2787,16 @@ function createRoutes(
     const workspace = await resolveWorkspace(config, ctx.params.id);
     const body = await readJsonBody(ctx.request);
     const portableFiles = planPortableFiles(workspace.path, body.files);
+    const importTargets = await Promise.all(
+      [opencodeConfigPath(workspace.path), openworkConfigPath(workspace.path), ...portableFiles.map((file) => file.path)].map(
+        (path) => resolveWorkspaceTarget(workspace.path, path),
+      ),
+    );
     await requireApproval(ctx, {
       workspaceId: workspace.id,
       action: "config.import",
       summary: "Import workspace config",
-      paths: [
-        opencodeConfigPath(workspace.path),
-        openworkConfigPath(workspace.path),
-        ...portableFiles.map((file) => file.absolutePath),
-      ],
+      paths: importTargets.map((target) => target.path),
     });
     await importWorkspace(workspace, body);
     await recordAudit(workspace.path, {
@@ -3209,15 +3209,16 @@ async function fetchRuntimeControl(path: string, init?: { method?: string; body?
 }
 
 async function readOpencodeConfig(workspaceRoot: string): Promise<Record<string, unknown>> {
-  const { data } = await readJsoncFile(opencodeConfigPath(workspaceRoot), {} as Record<string, unknown>);
+  const { data } = await readJsoncFile(opencodeConfigPath(workspaceRoot), {} as Record<string, unknown>, {
+    root: workspaceRoot,
+  });
   return data;
 }
 
 async function readOpenworkConfig(workspaceRoot: string): Promise<Record<string, unknown>> {
-  const path = openworkConfigPath(workspaceRoot);
-  if (!(await exists(path))) return {};
+  const raw = await readWorkspaceText(workspaceRoot, openworkConfigPath(workspaceRoot));
+  if (raw === null) return {};
   try {
-    const raw = await readFile(path, "utf8");
     return JSON.parse(raw) as Record<string, unknown>;
   } catch {
     throw new ApiError(422, "invalid_json", "Failed to parse openwork.json");
@@ -3280,8 +3281,7 @@ async function reloadOpencodeEngine(config: ServerConfig, workspace: WorkspaceIn
 async function writeOpenworkConfig(workspaceRoot: string, payload: Record<string, unknown>, merge: boolean): Promise<void> {
   const path = openworkConfigPath(workspaceRoot);
   const next = merge ? { ...(await readOpenworkConfig(workspaceRoot)), ...payload } : payload;
-  await ensureDir(join(workspaceRoot, ".opencode"));
-  await writeFile(path, JSON.stringify(next, null, 2) + "\n", "utf8");
+  await writeWorkspaceFile(workspaceRoot, path, JSON.stringify(next, null, 2) + "\n");
 }
 
 async function requireApproval(
@@ -3306,7 +3306,7 @@ async function exportWorkspace(
   const rawOpencode = await readOpencodeConfig(workspace.path);
   let opencode = sanitizePortableOpencodeConfig(rawOpencode);
   const openwork = sanitizeOpenworkTemplateConfig(await readOpenworkConfig(workspace.path));
-  const skills = await listSkills(workspace.path, false);
+  const skills = await listSkillEntries(workspace.path, false);
   const commands = await listCommands(workspace.path, "workspace");
   let files = await listPortableFiles(workspace.path);
   const warnings = collectWorkspaceExportWarnings({ opencode: rawOpencode, files });
@@ -3323,13 +3323,11 @@ async function exportWorkspace(
     opencode = sanitized.opencode;
     files = sanitized.files;
   }
-  const skillContents = await Promise.all(
-    skills.map(async (skill) => ({
-      name: skill.name,
-      description: skill.description,
-      content: await readFile(skill.path, "utf8"),
-    })),
-  );
+  const skillContents = skills.map((skill) => ({
+    name: skill.item.name,
+    description: skill.item.description,
+    content: skill.content,
+  }));
   const commandContents = await Promise.all(
     commands.map(async (command) => ({
       name: command.name,
@@ -3369,9 +3367,9 @@ async function importWorkspace(workspace: WorkspaceInfo, payload: Record<string,
   if (opencode) {
     const sanitizedOpencode = sanitizePortableOpencodeConfig(opencode);
     if (modes.opencode === "replace") {
-      await writeJsoncFile(opencodeConfigPath(workspace.path), sanitizedOpencode);
+      await writeJsoncFile(opencodeConfigPath(workspace.path), sanitizedOpencode, { root: workspace.path });
     } else {
-      await updateJsoncTopLevel(opencodeConfigPath(workspace.path), sanitizedOpencode);
+      await updateJsoncTopLevel(opencodeConfigPath(workspace.path), sanitizedOpencode, { root: workspace.path });
     }
   }
 
@@ -3386,7 +3384,7 @@ async function importWorkspace(workspace: WorkspaceInfo, payload: Record<string,
 
   if (skills.length > 0) {
     if (modes.skills === "replace") {
-      await rm(projectSkillsDir(workspace.path), { recursive: true, force: true });
+      await removeWorkspaceEntry(workspace.path, projectSkillsDir(workspace.path), { recursive: true });
     }
     for (const skill of skills) {
       await upsertSkill(workspace.path, skill);
@@ -3395,7 +3393,7 @@ async function importWorkspace(workspace: WorkspaceInfo, payload: Record<string,
 
   if (commands.length > 0) {
     if (modes.commands === "replace") {
-      await rm(projectCommandsDir(workspace.path), { recursive: true, force: true });
+      await removeWorkspaceEntry(workspace.path, projectCommandsDir(workspace.path), { recursive: true });
     }
     for (const command of commands) {
       if (command.content) {

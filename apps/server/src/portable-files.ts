@@ -1,8 +1,8 @@
-import { readdir, readFile, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { readdir } from "node:fs/promises";
+import { join, relative, resolve } from "node:path";
 
 import { ApiError } from "./errors.js";
-import { ensureDir, exists } from "./utils.js";
+import { readWorkspaceDirectory, readWorkspaceText, removeWorkspaceEntry, writeWorkspaceFile } from "./workspace-fs.js";
 
 export type PortableFile = {
   path: string;
@@ -94,33 +94,41 @@ export function planPortableFiles(workspaceRoot: string, value: unknown): Planne
   });
 }
 
-async function walkPortableFiles(root: string, currentPath: string, output: PortableFile[]): Promise<void> {
+async function walkPortableFiles(
+  workspaceRoot: string,
+  portableDir: string,
+  currentPath: string,
+  output: PortableFile[],
+): Promise<void> {
   const entries = await readdir(currentPath, { withFileTypes: true });
 
   for (const entry of entries) {
     const absolutePath = join(currentPath, entry.name);
     if (entry.isDirectory()) {
-      await walkPortableFiles(root, absolutePath, output);
+      await walkPortableFiles(workspaceRoot, portableDir, absolutePath, output);
       continue;
     }
     if (!entry.isFile()) continue;
 
-    const relativePath = normalizePortablePath(absolutePath.slice(root.length + 1));
+    const relativePath = normalizePortablePath(`.opencode/${relative(portableDir, absolutePath)}`);
     if (!isAllowedPortableFilePath(relativePath)) continue;
-    output.push({
-      path: relativePath,
-      content: await readFile(absolutePath, "utf8"),
+    const content = await readWorkspaceText(workspaceRoot, relativePath).catch((error) => {
+      if (error instanceof ApiError) return null;
+      throw error;
     });
+    if (content === null) continue;
+    output.push({ path: relativePath, content });
   }
 }
 
 export async function listPortableFiles(workspaceRoot: string): Promise<PortableFile[]> {
-  const root = resolve(workspaceRoot);
-  const portableRoot = join(root, ".opencode");
-  if (!(await exists(portableRoot))) return [];
-
+  const listing = await readWorkspaceDirectory(workspaceRoot, ".opencode").catch((error) => {
+    if (error instanceof ApiError) return null;
+    throw error;
+  });
+  if (!listing) return [];
   const output: PortableFile[] = [];
-  await walkPortableFiles(root, portableRoot, output);
+  await walkPortableFiles(workspaceRoot, listing.path, listing.path, output);
   output.sort((a, b) => a.path.localeCompare(b.path));
   return output;
 }
@@ -132,13 +140,12 @@ export async function writePortableFiles(workspaceRoot: string, value: unknown, 
   if (options?.replace) {
     const existing = await listPortableFiles(workspaceRoot);
     for (const file of existing) {
-      await rm(join(resolve(workspaceRoot), file.path), { force: true });
+      await removeWorkspaceEntry(workspaceRoot, file.path);
     }
   }
 
   for (const file of files) {
-    await ensureDir(dirname(file.absolutePath));
-    await writeFile(file.absolutePath, file.content, "utf8");
+    await writeWorkspaceFile(workspaceRoot, file.path, file.content);
   }
 
   return files;

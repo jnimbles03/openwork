@@ -52,6 +52,13 @@ Guidelines:
 - If a feature cannot yet write through the OpenWork server, treat that as an architecture gap and close it before depending on direct local writes.
 - Reads can fall back locally when necessary, but writes should be designed around the OpenWork server path.
 
+Workspace path containment (server side):
+
+- Every server read, write, delete, rename, and directory listing of a workspace-relative path goes through the workspace filesystem module (`apps/server/src/workspace-fs.ts`, `apps/server-v2/src/services/workspace-fs.ts`), never a bare `join(workspaceRoot, …)` plus `fs` call.
+- Paths are resolved against the real path of the workspace root. A symlink in a parent component is followed only when its real target stays inside the root; the final component is never followed (reads/writes/renames of a symlink are refused, deletes unlink the link itself).
+- Reads open with `O_NOFOLLOW` and refuse if the opened file is not the one that was resolved. Writes create a temp file with `O_EXCL | O_NOFOLLOW` in the resolved parent and rename it into place.
+- Resolution and the action are not interleaved with other filesystem requests in the same server process. When an approval sits between them, the handler passes the approved target back and the operation refuses if the path now resolves elsewhere.
+
 ## Agent authority map
 
 When OpenWork is edited from `openwork-enterprise`, architecture and runtime behavior should be sourced from this document.

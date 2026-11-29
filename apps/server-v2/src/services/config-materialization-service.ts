@@ -6,6 +6,7 @@ import type { JsonObject, ManagedConfigRecord, WorkspaceRecord } from "../databa
 import type { ServerWorkingDirectory } from "../database/working-directory.js";
 import { ensureWorkspaceConfigDir } from "../database/working-directory.js";
 import { RouteError } from "../http.js";
+import { readWorkspaceDirectory, readWorkspaceText, removeWorkspaceEntry, makeWorkspaceDirectory, writeWorkspaceFile } from "./workspace-fs.js";
 import { requestRemoteOpenwork, resolveRemoteWorkspaceTarget } from "../adapters/remote-openwork.js";
 
 const MANAGED_SKILL_DOMAIN = "openwork-managed";
@@ -153,28 +154,61 @@ function mergeObjects(base: JsonObject, patch: JsonObject): JsonObject {
   return next;
 }
 
-function writeJsonFile(filePath: string, value: unknown) {
+// `workspaceRoot` is set for files inside a workspace data directory; those go
+// through the workspace containment layer. Other paths are server-owned.
+function writeJsonFile(filePath: string, value: unknown, workspaceRoot?: string) {
+  const content = `${JSON.stringify(value, null, 2)}\n`;
+  if (workspaceRoot) {
+    writeWorkspaceFile(workspaceRoot, filePath, content);
+    return;
+  }
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+  fs.writeFileSync(filePath, content, "utf8");
 }
 
-function readJsonFile(filePath: string) {
+// Compatibility copies inside a workspace are best effort: a path the
+// containment layer refuses is skipped instead of failing reconciliation.
+function writeCompatibilityCopy(write: () => void) {
+  try {
+    write();
+  } catch (error) {
+    if (!(error instanceof RouteError)) throw error;
+  }
+}
+
+function readTextFile(filePath: string, workspaceRoot?: string) {
+  if (workspaceRoot) {
+    try {
+      return readWorkspaceText(workspaceRoot, filePath);
+    } catch {
+      return null;
+    }
+  }
   if (!fs.existsSync(filePath)) {
     return null;
   }
+  return fs.readFileSync(filePath, "utf8");
+}
+
+function readJsonFile(filePath: string, workspaceRoot?: string) {
+  const raw = readTextFile(filePath, workspaceRoot);
+  if (raw === null) {
+    return null;
+  }
   try {
-    return JSON.parse(fs.readFileSync(filePath, "utf8")) as JsonObject;
+    return JSON.parse(raw) as JsonObject;
   } catch {
     return null;
   }
 }
 
-function readJsoncFile(filePath: string) {
-  if (!fs.existsSync(filePath)) {
+function readJsoncFile(filePath: string, workspaceRoot?: string) {
+  const raw = readTextFile(filePath, workspaceRoot);
+  if (raw === null) {
     return null;
   }
   try {
-    return asObject(parseJsoncText(fs.readFileSync(filePath, "utf8")));
+    return asObject(parseJsoncText(raw));
   } catch {
     return null;
   }
@@ -217,23 +251,40 @@ function parseManagedSkillMetadata(content: string, fallbackName: string) {
   };
 }
 
-function readManagedSkillFiles(rootDir: string | null) {
-  if (!rootDir || !fs.existsSync(rootDir)) {
+function readManagedSkillFiles(rootDir: string | null, workspaceRoot?: string) {
+  if (!rootDir) {
     return [] as Array<{ content: string; key: string; path: string }>;
   }
+  const listDirectory = (directory: string) => {
+    if (workspaceRoot) {
+      try {
+        return readWorkspaceDirectory(workspaceRoot, directory)?.entries ?? null;
+      } catch {
+        return null;
+      }
+    }
+    return fs.existsSync(directory) ? fs.readdirSync(directory, { withFileTypes: true }) : null;
+  };
+  const readSkill = (filePath: string) => {
+    if (workspaceRoot) {
+      return readTextFile(filePath, workspaceRoot);
+    }
+    return fs.existsSync(filePath) && fs.statSync(filePath).isFile() ? fs.readFileSync(filePath, "utf8") : null;
+  };
 
   const items: Array<{ content: string; key: string; path: string }> = [];
   const visit = (directory: string, depth: number) => {
     if (depth > 2) {
       return;
     }
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    for (const entry of listDirectory(directory) ?? []) {
       if (!entry.isDirectory()) {
         continue;
       }
       const direct = path.join(directory, entry.name, "SKILL.md");
-      if (fs.existsSync(direct) && fs.statSync(direct).isFile()) {
-        items.push({ content: fs.readFileSync(direct, "utf8"), key: entry.name, path: direct });
+      const content = readSkill(direct);
+      if (content !== null) {
+        items.push({ content, key: entry.name, path: direct });
         continue;
       }
       visit(path.join(directory, entry.name), depth + 1);
@@ -388,13 +439,14 @@ export function createConfigMaterializationService(input: {
   }
 
   function readLegacyWorkspaceState(workspace: WorkspaceRecord) {
+    const dataDir = workspace.dataDir?.trim() || undefined;
     const openwork =
       readJsonFile(workspaceOpenworkConfigPath(workspace))
-      ?? (compatibilityOpenworkConfigPath(workspace) ? readJsonFile(compatibilityOpenworkConfigPath(workspace)!) : null)
+      ?? (compatibilityOpenworkConfigPath(workspace) ? readJsonFile(compatibilityOpenworkConfigPath(workspace)!, dataDir) : null)
       ?? buildDefaultOpenwork(workspace);
     const opencode =
       readJsoncFile(workspaceOpencodeConfigPath(workspace))
-      ?? (compatibilityOpencodeConfigPath(workspace) ? readJsoncFile(compatibilityOpencodeConfigPath(workspace)!) : null)
+      ?? (compatibilityOpencodeConfigPath(workspace) ? readJsoncFile(compatibilityOpencodeConfigPath(workspace)!, dataDir) : null)
       ?? buildDefaultOpencode();
     return {
       openwork: asObject(openwork),
@@ -469,7 +521,7 @@ export function createConfigMaterializationService(input: {
   function absorbManagedSkills(workspace: WorkspaceRecord) {
     const items = [
       ...readManagedSkillFiles(workspaceSkillRoots(workspace).sourceConfig),
-      ...readManagedSkillFiles(workspaceSkillRoots(workspace).sourceData),
+      ...readManagedSkillFiles(workspaceSkillRoots(workspace).sourceData, workspace.dataDir?.trim() || undefined),
     ];
     const seen = new Set<string>();
     const ids: string[] = [];
@@ -610,9 +662,12 @@ export function createConfigMaterializationService(input: {
       fs.rmSync(roots.managedConfig, { force: true, recursive: true });
       fs.mkdirSync(roots.managedConfig, { recursive: true });
     }
-    if (roots.compatibility) {
-      fs.rmSync(roots.compatibility, { force: true, recursive: true });
-      fs.mkdirSync(roots.compatibility, { recursive: true });
+    const dataDir = workspace.dataDir?.trim();
+    if (roots.compatibility && dataDir) {
+      writeCompatibilityCopy(() => {
+        removeWorkspaceEntry(dataDir, roots.compatibility!, { recursive: true });
+        makeWorkspaceDirectory(dataDir, roots.compatibility!);
+      });
     }
     for (const skill of skills) {
       const content = typeof asObject(skill.config).content === "string" ? String(asObject(skill.config).content) : "";
@@ -632,8 +687,11 @@ export function createConfigMaterializationService(input: {
           continue;
         }
         const destination = path.join(roots.compatibility, skillKey, "SKILL.md");
-        fs.mkdirSync(path.dirname(destination), { recursive: true });
-        fs.writeFileSync(destination, content.endsWith("\n") ? content : `${content}\n`, "utf8");
+        if (dataDir) {
+          writeCompatibilityCopy(() => {
+            writeWorkspaceFile(dataDir, destination, content.endsWith("\n") ? content : `${content}\n`);
+          });
+        }
       }
     }
   }
@@ -644,11 +702,14 @@ export function createConfigMaterializationService(input: {
     const snapshot = computeSnapshot(workspace);
     writeJsonFile(snapshot.materialized.configOpencodePath!, snapshot.effective.opencode);
     writeJsonFile(snapshot.materialized.configOpenworkPath!, snapshot.effective.openwork);
-    if (snapshot.materialized.compatibilityOpencodePath) {
-      writeJsonFile(snapshot.materialized.compatibilityOpencodePath, snapshot.effective.opencode);
+    const dataDir = workspace.dataDir?.trim() || undefined;
+    const compatibilityOpencodePath = snapshot.materialized.compatibilityOpencodePath;
+    if (compatibilityOpencodePath) {
+      writeCompatibilityCopy(() => writeJsonFile(compatibilityOpencodePath, snapshot.effective.opencode, dataDir));
     }
-    if (snapshot.materialized.compatibilityOpenworkPath) {
-      writeJsonFile(snapshot.materialized.compatibilityOpenworkPath, snapshot.effective.openwork);
+    const compatibilityOpenworkPath = snapshot.materialized.compatibilityOpenworkPath;
+    if (compatibilityOpenworkPath) {
+      writeCompatibilityCopy(() => writeJsonFile(compatibilityOpenworkPath, snapshot.effective.openwork, dataDir));
     }
     materializeSkills(workspace);
     return snapshot;

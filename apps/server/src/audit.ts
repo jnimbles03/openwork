@@ -3,6 +3,7 @@ import { appendFile, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import type { AuditEntry } from "./types.js";
 import { ensureDir, exists } from "./utils.js";
+import { appendWorkspaceFile, readWorkspaceText } from "./workspace-fs.js";
 
 function expandHome(value: string): string {
   if (value.startsWith("~/")) {
@@ -25,20 +26,16 @@ export function legacyAuditLogPath(workspaceRoot: string): string {
   return join(workspaceRoot, ".opencode", "openwork", "audit.jsonl");
 }
 
-async function resolveReadableAuditPath(workspaceRoot: string, workspaceId: string): Promise<string | null> {
+async function readAuditLog(workspaceRoot: string, workspaceId: string): Promise<string | null> {
   const primary = auditLogPath(workspaceId);
-  if (await exists(primary)) return primary;
-  const legacy = legacyAuditLogPath(workspaceRoot);
-  if (await exists(legacy)) return legacy;
-  return null;
+  if (await exists(primary)) return readFile(primary, "utf8");
+  return readWorkspaceText(workspaceRoot, legacyAuditLogPath(workspaceRoot)).catch(() => null);
 }
 
 export async function recordAudit(workspaceRoot: string, entry: AuditEntry): Promise<void> {
   const workspaceId = entry.workspaceId?.trim();
   if (!workspaceId) {
-    const path = legacyAuditLogPath(workspaceRoot);
-    await ensureDir(dirname(path));
-    await appendFile(path, JSON.stringify(entry) + "\n", "utf8");
+    await appendWorkspaceFile(workspaceRoot, legacyAuditLogPath(workspaceRoot), JSON.stringify(entry) + "\n");
     return;
   }
 
@@ -48,9 +45,8 @@ export async function recordAudit(workspaceRoot: string, entry: AuditEntry): Pro
 }
 
 export async function readLastAudit(workspaceRoot: string, workspaceId: string): Promise<AuditEntry | null> {
-  const path = await resolveReadableAuditPath(workspaceRoot, workspaceId);
-  if (!path) return null;
-  const content = await readFile(path, "utf8");
+  const content = await readAuditLog(workspaceRoot, workspaceId);
+  if (content === null) return null;
   const lines = content.trim().split("\n");
   const last = lines[lines.length - 1];
   if (!last) return null;
@@ -66,9 +62,8 @@ export async function readAuditEntries(
   workspaceId: string,
   limit = 50,
 ): Promise<AuditEntry[]> {
-  const path = await resolveReadableAuditPath(workspaceRoot, workspaceId);
-  if (!path) return [];
-  const content = await readFile(path, "utf8");
+  const content = await readAuditLog(workspaceRoot, workspaceId);
+  if (content === null) return [];
   const rawLines = content.trim().split("\n").filter(Boolean);
   if (!rawLines.length) return [];
   const slice = rawLines.slice(-Math.max(1, limit));

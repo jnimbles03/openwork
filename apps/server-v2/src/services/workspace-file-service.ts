@@ -9,6 +9,15 @@ import type { RuntimeService } from "./runtime-service.js";
 import type { ConfigMaterializationService } from "./config-materialization-service.js";
 import { RouteError } from "../http.js";
 import { requestRemoteOpenwork, requestRemoteOpenworkRaw, resolveRemoteWorkspaceTarget } from "../adapters/remote-openwork.js";
+import {
+  appendWorkspaceFile,
+  makeWorkspaceDirectory,
+  readWorkspaceDirectory,
+  readWorkspaceFile,
+  removeWorkspaceEntry,
+  renameWorkspaceEntry,
+  writeWorkspaceFile,
+} from "./workspace-fs.js";
 
 const FILE_SESSION_DEFAULT_TTL_MS = 15 * 60 * 1000;
 const FILE_SESSION_MIN_TTL_MS = 30 * 1000;
@@ -143,13 +152,7 @@ function nowIso() {
 }
 
 function recordAuditEntry(workspaceId: string, workspaceRoot: string, action: string, target: string, summary: string) {
-  const auditRoot = process.env.OPENWORK_DATA_DIR?.trim()
-    ? path.join(process.env.OPENWORK_DATA_DIR.trim(), "audit")
-    : path.join(workspaceRoot, ".opencode", "openwork");
-  fs.mkdirSync(auditRoot, { recursive: true });
-  const filePath = process.env.OPENWORK_DATA_DIR?.trim()
-    ? path.join(auditRoot, `${workspaceId}.jsonl`)
-    : path.join(auditRoot, "audit.jsonl");
+  const dataDir = process.env.OPENWORK_DATA_DIR?.trim();
   const entry = {
     action,
     actor: { type: "remote" },
@@ -159,7 +162,13 @@ function recordAuditEntry(workspaceId: string, workspaceRoot: string, action: st
     timestamp: nowMs(),
     workspaceId,
   };
-  fs.appendFileSync(filePath, `${JSON.stringify(entry)}\n`, "utf8");
+  if (!dataDir) {
+    appendWorkspaceFile(workspaceRoot, ".opencode/openwork/audit.jsonl", `${JSON.stringify(entry)}\n`);
+    return;
+  }
+  const auditRoot = path.join(dataDir, "audit");
+  fs.mkdirSync(auditRoot, { recursive: true });
+  fs.appendFileSync(path.join(auditRoot, `${workspaceId}.jsonl`), `${JSON.stringify(entry)}\n`, "utf8");
 }
 
 function initializeWorkspaceFiles(workspaceRoot: string) {
@@ -217,15 +226,6 @@ function normalizeWorkspaceRelativePath(input: string, options: { allowSubdirs: 
   }
   normalized = parts.join("/");
   return normalized;
-}
-
-function resolveSafeChildPath(root: string, child: string) {
-  const rootResolved = path.resolve(root);
-  const candidate = path.resolve(rootResolved, child);
-  if (candidate === rootResolved || !candidate.startsWith(rootResolved + path.sep)) {
-    throw new RouteError(400, "invalid_request", "Path traversal is not allowed.");
-  }
-  return candidate;
 }
 
 function fileRevision(info: { mtimeMs: number; size: number }) {
@@ -310,13 +310,8 @@ function parseOperations(input: unknown) {
   return input as Array<Record<string, unknown>>;
 }
 
-function resolveInboxDir(workspaceRoot: string) {
-  return path.join(workspaceRoot, ".opencode", "openwork", "inbox");
-}
-
-function resolveOutboxDir(workspaceRoot: string) {
-  return path.join(workspaceRoot, ".opencode", "openwork", "outbox");
-}
+const INBOX_DIR = ".opencode/openwork/inbox";
+const OUTBOX_DIR = ".opencode/openwork/outbox";
 
 function encodeArtifactId(relativePath: string) {
   return Buffer.from(relativePath, "utf8").toString("base64url");
@@ -539,10 +534,17 @@ export function createWorkspaceFileService(input: {
     return { session, workspace, workspaceRoot: resolveWorkspaceRoot(workspace) };
   }
 
-  async function listArtifacts(rootDir: string) {
-    if (!fs.existsSync(rootDir)) {
+  async function listArtifacts(workspaceRoot: string, relativeDir: string) {
+    let listing: ReturnType<typeof readWorkspaceDirectory> = null;
+    try {
+      listing = readWorkspaceDirectory(workspaceRoot, relativeDir);
+    } catch {
+      listing = null;
+    }
+    if (!listing) {
       return [] as Array<{ id: string; path: string; size: number; updatedAt: number }>;
     }
+    const rootDir = listing.path;
     const items: Array<{ id: string; path: string; size: number; updatedAt: number }> = [];
     const walk = (directory: string) => {
       for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
@@ -555,7 +557,7 @@ export function createWorkspaceFileService(input: {
           continue;
         }
         const relativePath = normalizeWorkspaceRelativePath(path.relative(rootDir, absolute), { allowSubdirs: true });
-        const info = fs.statSync(absolute);
+        const info = fs.lstatSync(absolute);
         items.push({
           id: encodeArtifactId(relativePath),
           path: relativePath,
@@ -575,7 +577,7 @@ export function createWorkspaceFileService(input: {
       for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
         const absolute = path.join(directory, entry.name);
         const relativePath = normalizeWorkspaceRelativePath(path.relative(workspaceRoot, absolute), { allowSubdirs: true });
-        const info = fs.statSync(absolute);
+        const info = fs.lstatSync(absolute);
         if (entry.isDirectory()) {
           items.push({ kind: "dir", mtimeMs: info.mtimeMs, path: relativePath, revision: fileRevision({ mtimeMs: info.mtimeMs, size: 0 }), size: 0 });
           visit(absolute);
@@ -737,13 +739,12 @@ export function createWorkspaceFileService(input: {
         };
       }
       const workspace = resolveWorkspaceOrThrow(input.repositories, workspaceId);
-      const rootDir = resolveOutboxDir(resolveWorkspaceRoot(workspace));
       const relativePath = decodeArtifactId(artifactId);
-      const absolutePath = resolveSafeChildPath(rootDir, relativePath);
-      if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
+      const file = readWorkspaceFile(resolveWorkspaceRoot(workspace), `${OUTBOX_DIR}/${relativePath}`);
+      if (!file?.bytes) {
         throw new HTTPException(404, { message: "Artifact not found." });
       }
-      return { absolutePath, filename: path.basename(relativePath), size: fs.statSync(absolutePath).size };
+      return { buffer: file.bytes, filename: path.basename(relativePath), size: file.stats.size };
     },
 
     async downloadInboxItem(workspaceId: string, inboxId: string) {
@@ -763,13 +764,12 @@ export function createWorkspaceFileService(input: {
         };
       }
       const workspace = resolveWorkspaceOrThrow(input.repositories, workspaceId);
-      const rootDir = resolveInboxDir(resolveWorkspaceRoot(workspace));
       const relativePath = decodeArtifactId(inboxId);
-      const absolutePath = resolveSafeChildPath(rootDir, relativePath);
-      if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
+      const file = readWorkspaceFile(resolveWorkspaceRoot(workspace), `${INBOX_DIR}/${relativePath}`);
+      if (!file?.bytes) {
         throw new HTTPException(404, { message: "Inbox item not found." });
       }
-      return { absolutePath, filename: path.basename(relativePath), size: fs.statSync(absolutePath).size };
+      return { buffer: file.bytes, filename: path.basename(relativePath), size: file.stats.size };
     },
 
     getReloadEvents(workspaceId: string, since?: number) {
@@ -805,7 +805,7 @@ export function createWorkspaceFileService(input: {
         });
       }
       const workspace = resolveWorkspaceOrThrow(input.repositories, workspaceId);
-      return { items: await listArtifacts(resolveOutboxDir(resolveWorkspaceRoot(workspace))) };
+      return { items: await listArtifacts(resolveWorkspaceRoot(workspace), OUTBOX_DIR) };
     },
 
     async listFileSessionCatalogSnapshot(workspaceId: string, sessionId: string, actorKey: string, actorKind: "client" | "host", inputValue: { after?: string | null; includeDirs?: boolean; limit?: string | null; prefix?: string | null }) {
@@ -882,7 +882,7 @@ export function createWorkspaceFileService(input: {
         });
       }
       const workspace = resolveWorkspaceOrThrow(input.repositories, workspaceId);
-      const items = await listArtifacts(resolveInboxDir(resolveWorkspaceRoot(workspace)));
+      const items = await listArtifacts(resolveWorkspaceRoot(workspace), INBOX_DIR);
       return {
         items: items.map((item) => ({ ...item, id: encodeArtifactId(item.path), name: path.basename(item.path) })),
       };
@@ -903,17 +903,17 @@ export function createWorkspaceFileService(input: {
       if (!/\.(md|mdx|markdown)$/i.test(relativePath)) {
         throw new RouteError(400, "invalid_request", "Only markdown files are supported by the simple content routes.");
       }
-      const absolutePath = resolveSafeChildPath(resolveWorkspaceRoot(workspace), relativePath);
-      if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
+      const file = readWorkspaceFile(resolveWorkspaceRoot(workspace), relativePath, { maxBytes: FILE_SESSION_MAX_FILE_BYTES });
+      if (!file) {
         throw new HTTPException(404, { message: "File not found." });
       }
-      const info = fs.statSync(absolutePath);
-      if (info.size > FILE_SESSION_MAX_FILE_BYTES) {
+      const info = file.stats;
+      if (!file.bytes) {
         throw new RouteError(413, "invalid_request", "File exceeds the maximum supported size.");
       }
       return {
         bytes: info.size,
-        content: fs.readFileSync(absolutePath, "utf8"),
+        content: file.bytes.toString("utf8"),
         path: relativePath,
         updatedAt: info.mtimeMs,
       };
@@ -934,17 +934,17 @@ export function createWorkspaceFileService(input: {
       const { workspaceRoot } = resolveFileSession(workspaceId, sessionId, actorKey, actorKind);
       const items = parseBatchPathList(paths).map((relativePath) => {
         try {
-          const absolutePath = resolveSafeChildPath(workspaceRoot, relativePath);
-          if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isFile()) {
+          const file = readWorkspaceFile(workspaceRoot, relativePath, { maxBytes: FILE_SESSION_MAX_FILE_BYTES });
+          if (!file) {
             return { code: "file_not_found", message: "File not found", ok: false, path: relativePath };
           }
-          const info = fs.statSync(absolutePath);
-          if (info.size > FILE_SESSION_MAX_FILE_BYTES) {
+          const info = file.stats;
+          if (!file.bytes) {
             return { code: "file_too_large", maxBytes: FILE_SESSION_MAX_FILE_BYTES, message: "File exceeds size limit", ok: false, path: relativePath, size: info.size };
           }
           return {
             bytes: info.size,
-            contentBase64: fs.readFileSync(absolutePath).toString("base64"),
+            contentBase64: file.bytes.toString("base64"),
             kind: "file",
             ok: true,
             path: relativePath,
@@ -1060,15 +1060,13 @@ export function createWorkspaceFileService(input: {
         return text.trim() ? JSON.parse(text) as { bytes: number; path: string } : { bytes: file.size, path: requestedPath || file.name };
       }
       const workspace = resolveWorkspaceOrThrow(input.repositories, workspaceId);
-      const rootDir = resolveInboxDir(resolveWorkspaceRoot(workspace));
       const relativePath = normalizeWorkspaceRelativePath(requestedPath || file.name, { allowSubdirs: true });
       if (file.size > FILE_SESSION_MAX_FILE_BYTES) {
         throw new RouteError(413, "invalid_request", "File exceeds the maximum supported size.");
       }
-      const absolutePath = resolveSafeChildPath(rootDir, relativePath);
-      fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
-      fs.writeFileSync(absolutePath, Buffer.from(await file.arrayBuffer()));
-      await audit(workspace, "workspace.inbox.upload", absolutePath, `Uploaded ${relativePath} to the workspace inbox.`);
+      const bytes = Buffer.from(await file.arrayBuffer());
+      const written = writeWorkspaceFile(resolveWorkspaceRoot(workspace), `${INBOX_DIR}/${relativePath}`, bytes);
+      await audit(workspace, "workspace.inbox.upload", written.path, `Uploaded ${relativePath} to the workspace inbox.`);
       return { bytes: file.size, path: relativePath };
     },
 
@@ -1089,20 +1087,18 @@ export function createWorkspaceFileService(input: {
       if (!/\.(md|mdx|markdown)$/i.test(relativePath)) {
         throw new RouteError(400, "invalid_request", "Only markdown files are supported by the simple content routes.");
       }
-      const absolutePath = resolveSafeChildPath(resolveWorkspaceRoot(workspace), relativePath);
-      const before = fs.existsSync(absolutePath) ? fs.statSync(absolutePath) : null;
-      if (before && !before.isFile()) {
-        throw new RouteError(400, "invalid_request", "Path must point to a file.");
-      }
-      if (!inputValue.force && before && inputValue.baseUpdatedAt !== undefined && inputValue.baseUpdatedAt !== null && before.mtimeMs !== inputValue.baseUpdatedAt) {
-        throw new RouteError(409, "conflict", "File changed since it was loaded.");
-      }
       if (Buffer.byteLength(inputValue.content, "utf8") > FILE_SESSION_MAX_FILE_BYTES) {
         throw new RouteError(413, "invalid_request", "File exceeds the maximum supported size.");
       }
-      fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
-      fs.writeFileSync(absolutePath, inputValue.content, "utf8");
-      const after = fs.statSync(absolutePath);
+      const written = writeWorkspaceFile(resolveWorkspaceRoot(workspace), relativePath, inputValue.content, {
+        precondition: (before) => {
+          if (!inputValue.force && before && inputValue.baseUpdatedAt !== undefined && inputValue.baseUpdatedAt !== null && before.mtimeMs !== inputValue.baseUpdatedAt) {
+            throw new RouteError(409, "conflict", "File changed since it was loaded.");
+          }
+        },
+      });
+      const absolutePath = written.path;
+      const after = written.stats;
       fileSessions.recordWorkspaceEvent({ path: relativePath, revision: fileRevision(after), type: "write", workspaceId });
       reloadEvents.record(workspaceId, "config", { action: "updated", name: path.basename(relativePath), path: absolutePath, type: "config" });
       await audit(workspace, "workspace.file.write", absolutePath, `Wrote ${relativePath} through the simple content route.`);
@@ -1128,21 +1124,35 @@ export function createWorkspaceFileService(input: {
       const items: Array<Record<string, unknown>> = [];
       for (const write of parseBatchWriteList(writes)) {
         try {
-          const absolutePath = resolveSafeChildPath(workspaceRoot, write.path);
           const bytes = Buffer.from(write.contentBase64, "base64");
           if (bytes.byteLength > FILE_SESSION_MAX_FILE_BYTES) {
             items.push({ code: "file_too_large", maxBytes: FILE_SESSION_MAX_FILE_BYTES, message: "File exceeds size limit", ok: false, path: write.path, size: bytes.byteLength });
             continue;
           }
-          const before = fs.existsSync(absolutePath) ? fs.statSync(absolutePath) : null;
-          const currentRevision = before ? fileRevision(before) : null;
-          if (!write.force && write.ifMatchRevision && currentRevision !== write.ifMatchRevision) {
+          let currentRevision: string | null = null;
+          let conflict = false;
+          const written = (() => {
+            try {
+              return writeWorkspaceFile(workspaceRoot, write.path, bytes, {
+                precondition: (before) => {
+                  currentRevision = before ? fileRevision(before) : null;
+                  if (!write.force && write.ifMatchRevision && currentRevision !== write.ifMatchRevision) {
+                    conflict = true;
+                    throw new RouteError(409, "conflict", "File changed since it was loaded.");
+                  }
+                },
+              });
+            } catch (error) {
+              if (conflict) return null;
+              throw error;
+            }
+          })();
+          if (!written) {
             items.push({ code: "conflict", currentRevision, expectedRevision: write.ifMatchRevision, message: "File changed since it was loaded", ok: false, path: write.path });
             continue;
           }
-          fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
-          fs.writeFileSync(absolutePath, bytes);
-          const after = fs.statSync(absolutePath);
+          const absolutePath = written.path;
+          const after = written.stats;
           const revision = fileRevision(after);
           fileSessions.recordWorkspaceEvent({ path: write.path, revision, type: "write", workspaceId });
           reloadEvents.record(workspaceId, "config", { action: "updated", name: path.basename(write.path), path: absolutePath, type: "config" });
@@ -1177,8 +1187,7 @@ export function createWorkspaceFileService(input: {
         try {
           if (type === "mkdir") {
             const relativePath = normalizeWorkspaceRelativePath(String(operation.path ?? ""), { allowSubdirs: true });
-            const absolutePath = resolveSafeChildPath(workspaceRoot, relativePath);
-            fs.mkdirSync(absolutePath, { recursive: true });
+            const absolutePath = makeWorkspaceDirectory(workspaceRoot, relativePath);
             fileSessions.recordWorkspaceEvent({ path: relativePath, type: "mkdir", workspaceId });
             reloadEvents.record(workspaceId, "config", { action: "updated", name: path.basename(relativePath), path: absolutePath, type: "config" });
             items.push({ ok: true, path: relativePath, type });
@@ -1186,12 +1195,11 @@ export function createWorkspaceFileService(input: {
           }
           if (type === "delete") {
             const relativePath = normalizeWorkspaceRelativePath(String(operation.path ?? ""), { allowSubdirs: true });
-            const absolutePath = resolveSafeChildPath(workspaceRoot, relativePath);
-            if (!fs.existsSync(absolutePath)) {
+            const absolutePath = removeWorkspaceEntry(workspaceRoot, relativePath, { recursive: operation.recursive === true });
+            if (!absolutePath) {
               items.push({ code: "file_not_found", message: "Path not found", ok: false, path: relativePath, type });
               continue;
             }
-            fs.rmSync(absolutePath, { force: false, recursive: operation.recursive === true });
             fileSessions.recordWorkspaceEvent({ path: relativePath, type: "delete", workspaceId });
             reloadEvents.record(workspaceId, "config", { action: "removed", name: path.basename(relativePath), path: absolutePath, type: "config" });
             await audit(workspace, "workspace.files.session.delete", absolutePath, `Deleted ${relativePath} through a file session.`);
@@ -1201,14 +1209,13 @@ export function createWorkspaceFileService(input: {
           if (type === "rename") {
             const from = normalizeWorkspaceRelativePath(String(operation.from ?? ""), { allowSubdirs: true });
             const to = normalizeWorkspaceRelativePath(String(operation.to ?? ""), { allowSubdirs: true });
-            const fromAbsolute = resolveSafeChildPath(workspaceRoot, from);
-            const toAbsolute = resolveSafeChildPath(workspaceRoot, to);
-            if (!fs.existsSync(fromAbsolute)) {
+            const renamed = renameWorkspaceEntry(workspaceRoot, from, to);
+            if (!renamed) {
               items.push({ code: "file_not_found", from, message: "Source path not found", ok: false, to, type });
               continue;
             }
-            fs.mkdirSync(path.dirname(toAbsolute), { recursive: true });
-            fs.renameSync(fromAbsolute, toAbsolute);
+            const fromAbsolute = renamed.from;
+            const toAbsolute = renamed.to;
             fileSessions.recordWorkspaceEvent({ path: from, toPath: to, type: "rename", workspaceId });
             reloadEvents.record(workspaceId, "config", { action: "updated", name: path.basename(to), path: toAbsolute, type: "config" });
             await audit(workspace, "workspace.files.session.rename", `${fromAbsolute} -> ${toAbsolute}`, `Renamed ${from} to ${to} through a file session.`);
