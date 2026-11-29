@@ -4,7 +4,7 @@ import { createAppDependencies } from "./context/app-dependencies.js";
 import type { AppBindings } from "./context/request-context.js";
 import { requestContextMiddleware } from "./context/request-context.js";
 import { buildErrorResponse } from "./http.js";
-import { errorHandlingMiddleware } from "./middleware/error-handler.js";
+import { errorHandlingMiddleware, renderAppError } from "./middleware/error-handler.js";
 import { requestLoggerMiddleware } from "./middleware/request-logger.js";
 import { requestIdMiddleware } from "./middleware/request-id.js";
 import { responseFinalizerMiddleware } from "./middleware/response-finalizer.js";
@@ -25,6 +25,9 @@ export function createApp(options: CreateAppOptions = {}) {
   app.use("*", errorHandlingMiddleware);
 
   registerRoutes(app, dependencies);
+
+  // Hono hands errors thrown by handlers to onError at the throwing layer, before outer middleware can catch them.
+  app.onError((error, c) => renderAppError(error, c));
 
   app.notFound((c) => {
     const requestId = c.get("requestId");

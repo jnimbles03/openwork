@@ -145,33 +145,46 @@ test("managed resource routes cover MCPs, plugins, skills, shares, export/import
   expect((hubSkillRecord?.metadata as any)?.install?.kind).toBe("hub");
   globalThis.fetch = originalFetch;
 
-  const cloudServer = Bun.serve({
-    fetch(request) {
-      const url = new URL(request.url);
-      if (url.pathname === "/v1/me") {
-        return Response.json({ user: { id: "usr_123" } });
+  const cloudRequests: string[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: URL | RequestInfo, init?: RequestInit | BunFetchRequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://app.openworklabs.com/")) {
+        cloudRequests.push(url);
+        return url === "https://app.openworklabs.com/v1/me"
+          ? Response.json({ user: { id: "usr_123" } })
+          : new Response("not found", { status: 404 });
       }
-      return new Response("not found", { status: 404 });
+      return originalFetch(input, init);
     },
-    hostname: "127.0.0.1",
-    port: 0,
-  });
-  tempRoots.push(path.join(root, `cloud-server-${cloudServer.port}`));
+    { preconnect: originalFetch.preconnect },
+  ) as typeof fetch;
   try {
     const cloudPersist = await app.request("http://openwork.local/system/cloud-signin", {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ auth: { authToken: "token-demo" }, cloudBaseUrl: `http://127.0.0.1:${cloudServer.port}` }),
+      body: JSON.stringify({ auth: { authToken: "token-demo" }, cloudBaseUrl: "https://app.openworklabs.com" }),
     });
     const cloudValidated = await app.request("http://openwork.local/system/cloud-signin/validate", { method: "POST" });
     const cloudCleared = await app.request("http://openwork.local/system/cloud-signin", { method: "DELETE" });
     expect(cloudPersist.status).toBe(200);
     expect(cloudValidated.status).toBe(200);
-    expect((await cloudValidated.json()).data.ok).toBe(true);
+    const cloudValidatedBody = await cloudValidated.json();
+    expect(cloudValidatedBody.data.ok).toBe(true);
+    expect(cloudValidatedBody.data.record.userId).toBe("usr_123");
+    expect(cloudRequests).toEqual(["https://app.openworklabs.com/v1/me"]);
     expect(cloudCleared.status).toBe(200);
     expect((await cloudCleared.json()).data).toBeNull();
+
+    const loopbackPersist = await app.request("http://openwork.local/system/cloud-signin", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ auth: { authToken: "token-demo" }, cloudBaseUrl: "http://127.0.0.1:8080" }),
+    });
+    expect(loopbackPersist.status).toBe(400);
+    expect(dependencies.persistence.repositories.cloudSignin.getPrimary()).toBeNull();
   } finally {
-    cloudServer.stop(true);
+    globalThis.fetch = originalFetch;
   }
 
   const publisherServer = Bun.serve({

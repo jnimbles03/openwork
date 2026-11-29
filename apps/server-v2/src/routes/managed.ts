@@ -53,6 +53,12 @@ function requireVisible(c: Context<AppBindings>) {
   return requestContext;
 }
 
+function requireHostScope(c: Context<AppBindings>) {
+  const requestContext = getRequestContext(c);
+  requestContext.services.auth.requireHost(requestContext.actor);
+  return requestContext;
+}
+
 function requireWorkspace(c: Context<AppBindings>) {
   const requestContext = requireVisible(c);
   const workspaceId = c.req.param("workspaceId") ?? "";
@@ -185,10 +191,10 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
       description: "Stores cloud signin metadata in the server-owned database.",
       responses: withCommonErrorResponses({
         200: jsonResponse("Cloud signin persisted successfully.", cloudSigninResponseSchema),
-      }, { includeInvalidRequest: true, includeUnauthorized: true }),
+      }, { includeForbidden: true, includeInvalidRequest: true, includeUnauthorized: true }),
     }),
     async (c) => {
-      const requestContext = requireVisible(c);
+      const requestContext = requireHostScope(c);
       const body = await parseJsonBody(cloudSigninWriteSchema, c.req.raw);
       return c.json(buildSuccessResponse(requestContext.requestId, requestContext.services.managed.upsertCloudSignin(body)));
     },
@@ -202,10 +208,10 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
       description: "Validates the stored cloud signin token against the configured cloud base URL.",
       responses: withCommonErrorResponses({
         200: jsonResponse("Cloud signin validated successfully.", cloudSigninValidationResponseSchema),
-      }, { includeNotFound: true, includeUnauthorized: true }),
+      }, { includeForbidden: true, includeInvalidRequest: true, includeNotFound: true, includeUnauthorized: true }),
     }),
     async (c) => {
-      const requestContext = requireVisible(c);
+      const requestContext = requireHostScope(c);
       return c.json(buildSuccessResponse(requestContext.requestId, await requestContext.services.managed.validateCloudSignin()));
     },
   );
@@ -218,10 +224,10 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
       description: "Removes the server-owned cloud signin record for the current OpenWork server.",
       responses: withCommonErrorResponses({
         200: jsonResponse("Cloud signin cleared successfully.", cloudSigninResponseSchema),
-      }, { includeUnauthorized: true }),
+      }, { includeForbidden: true, includeUnauthorized: true }),
     }),
     async (c) => {
-      const requestContext = requireVisible(c);
+      const requestContext = requireHostScope(c);
       return c.json(buildSuccessResponse(requestContext.requestId, requestContext.services.managed.clearCloudSignin()));
     },
   );
