@@ -31,6 +31,7 @@ const BLOCKED_OPERATION_IDS = new Set([
   "deleteV1OrgsByOrgId",
   "postWorkersByWorkerIdTokens",
   "postV1WorkersByWorkerIdTokens",
+  "postV1WorkersByIdTokens",
 ])
 
 export type OpenApiOperation = {

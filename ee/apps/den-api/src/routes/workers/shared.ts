@@ -17,6 +17,7 @@ import { db } from "../../db.js"
 import { env } from "../../env.js"
 import type { UserOrganizationsContext } from "../../middleware/index.js"
 import { denTypeIdSchema } from "../../openapi.js"
+import { roleIncludesOwner } from "../../orgs.js"
 import type { AuthContextVariables } from "../../session.js"
 import { deprovisionWorker, provisionWorker } from "../../workers/provisioner.js"
 import { customDomainForWorker } from "../../workers/vanity-domain.js"
@@ -210,13 +211,78 @@ async function resolveConnectUrlFromCandidates(workerId: WorkerId, instanceUrl: 
   return null
 }
 
-async function getWorkerRuntimeAccess(workerId: WorkerId) {
-  const instance = await getLatestWorkerInstance(workerId)
-  const tokenRows = await db
+type DbTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+type WorkerTokenRow = typeof WorkerTokenTable.$inferSelect
+
+export function memberMayCreateWorker(role: string, destination: WorkerRow["destination"]) {
+  return destination === "local" || roleIncludesOwner(role)
+}
+
+function memberMayHoldHostToken(input: { role: string; userId: UserId; worker: WorkerRow }) {
+  if (roleIncludesOwner(input.role)) {
+    return true
+  }
+  return input.worker.destination === "local" && input.worker.created_by_user_id === input.userId
+}
+
+export async function lockOrganizationMembership(
+  tx: DbTransaction,
+  input: { orgId: OrgId; userId: UserId },
+  strength: "update" | "share",
+) {
+  const rows = await tx
+    .select({ id: MemberTable.id, role: MemberTable.role })
+    .from(MemberTable)
+    .where(and(eq(MemberTable.organizationId, input.orgId), eq(MemberTable.userId, input.userId)))
+    .limit(1)
+    .for(strength)
+
+  return rows[0] ?? null
+}
+
+async function readActiveWorkerTokens(executor: Pick<typeof db, "select">, workerId: WorkerId) {
+  return executor
     .select()
     .from(WorkerTokenTable)
     .where(and(eq(WorkerTokenTable.worker_id, workerId), isNull(WorkerTokenTable.revoked_at)))
     .orderBy(asc(WorkerTokenTable.created_at))
+}
+
+/**
+ * Loads a worker together with its host-scoped tokens only when the caller may
+ * hold that worker's host token. The membership and worker rows stay locked
+ * while the tokens are read so a role change or worker swap cannot interleave.
+ */
+export async function authorizeWorkerHostAccess(input: { workerId: WorkerId; orgId: OrgId; userId: UserId }) {
+  return db.transaction(async (tx) => {
+    const membership = await lockOrganizationMembership(tx, { orgId: input.orgId, userId: input.userId }, "share")
+    if (!membership) {
+      return { ok: false as const, error: "worker_not_found" as const }
+    }
+
+    const workerRows = await tx
+      .select()
+      .from(WorkerTable)
+      .where(and(eq(WorkerTable.id, input.workerId), eq(WorkerTable.org_id, input.orgId)))
+      .limit(1)
+      .for("share")
+    const worker = workerRows[0]
+    if (!worker) {
+      return { ok: false as const, error: "worker_not_found" as const }
+    }
+
+    if (!memberMayHoldHostToken({ role: membership.role, userId: input.userId, worker })) {
+      return { ok: false as const, error: "forbidden" as const }
+    }
+
+    const tokenRows = await readActiveWorkerTokens(tx, worker.id)
+    return { ok: true as const, worker, tokenRows }
+  })
+}
+
+async function getWorkerRuntimeAccess(workerId: WorkerId, authorizedTokenRows?: WorkerTokenRow[]) {
+  const instance = await getLatestWorkerInstance(workerId)
+  const tokenRows = authorizedTokenRows ?? await readActiveWorkerTokens(db, workerId)
 
   const hostToken = tokenRows.find((entry) => entry.scope === "host")?.token ?? null
   if (!instance?.url || !hostToken) {
@@ -235,8 +301,9 @@ export async function fetchWorkerRuntimeJson(input: {
   path: string
   method?: "GET" | "POST"
   body?: unknown
+  authorizedTokenRows?: WorkerTokenRow[]
 }) {
-  const access = await getWorkerRuntimeAccess(input.workerId)
+  const access = await getWorkerRuntimeAccess(input.workerId, input.authorizedTokenRows)
   if (!access) {
     return {
       ok: false as const,
@@ -424,13 +491,7 @@ export async function setWorkerBillingSubscription(input: {
   )
 }
 
-export async function getWorkerTokensAndConnect(worker: WorkerRow) {
-  const tokenRows = await db
-    .select()
-    .from(WorkerTokenTable)
-    .where(and(eq(WorkerTokenTable.worker_id, worker.id), isNull(WorkerTokenTable.revoked_at)))
-    .orderBy(asc(WorkerTokenTable.created_at))
-
+export async function getWorkerTokensAndConnect(worker: WorkerRow, tokenRows: WorkerTokenRow[]) {
   const hostToken = tokenRows.find((entry) => entry.scope === "host")?.token ?? null
   const clientToken = tokenRows.find((entry) => entry.scope === "client")?.token ?? null
 

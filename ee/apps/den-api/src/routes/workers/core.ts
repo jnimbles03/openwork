@@ -10,6 +10,7 @@ import { denTypeIdSchema, emptyResponse, forbiddenSchema, invalidRequestSchema, 
 import { getOrganizationLimitStatus } from "../../organization-limits.js"
 import type { WorkerRouteVariables } from "./shared.js"
 import {
+  authorizeWorkerHostAccess,
   continueCloudProvisioning,
   createWorkerSchema,
   deleteWorkerCascade,
@@ -17,7 +18,10 @@ import {
   getWorkerByIdForOrg,
   getWorkerTokensAndConnect,
   listWorkersQuerySchema,
+  lockOrganizationMembership,
+  memberMayCreateWorker,
   parseWorkerIdParam,
+  parseUserId,
   toInstanceResponse,
   toWorkerResponse,
   token,
@@ -170,6 +174,7 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
         202: jsonResponse("Cloud worker creation started successfully.", workerCreateResponseSchema),
         400: jsonResponse("The worker creation payload was invalid.", z.union([invalidRequestSchema, organizationUnavailableSchema, workspacePathRequiredSchema])),
         401: jsonResponse("The caller must be signed in to create workers.", unauthorizedSchema),
+        403: jsonResponse("Only workspace owners can create cloud workers.", forbiddenSchema),
         409: jsonResponse("The organization has reached its worker limit.", orgLimitReachedSchema),
       },
     }),
@@ -189,58 +194,83 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
       return c.json({ error: "workspace_path_required" }, 400)
     }
 
-    if (input.destination === "cloud") {
-      const workerLimit = await getOrganizationLimitStatus(orgId, "workers")
-      if (workerLimit.exceeded) {
-        return c.json({
-          error: "org_limit_reached",
-          limitType: "workers",
-          limit: workerLimit.limit,
-          currentCount: workerLimit.currentCount,
-          message: `This workspace currently supports up to ${workerLimit.limit} workers. Contact support to increase the limit.`,
-        }, 409)
-      }
-    }
-
     const workerId = createDenTypeId("worker")
     const workerStatus = input.destination === "cloud" ? "provisioning" : "healthy"
-
-    await db.insert(WorkerTable).values({
-      id: workerId,
-      org_id: orgId,
-      created_by_user_id: user.id,
-      name: input.name,
-      description: input.description,
-      destination: input.destination,
-      status: workerStatus,
-      image_version: input.imageVersion,
-      workspace_path: input.workspacePath,
-      sandbox_backend: input.sandboxBackend,
-    })
-
     const hostToken = token()
     const clientToken = token()
     const activityToken = token()
-    await db.insert(WorkerTokenTable).values([
-      {
-        id: createDenTypeId("workerToken"),
-        worker_id: workerId,
-        scope: "host",
-        token: hostToken,
-      },
-      {
-        id: createDenTypeId("workerToken"),
-        worker_id: workerId,
-        scope: "client",
-        token: clientToken,
-      },
-      {
-        id: createDenTypeId("workerToken"),
-        worker_id: workerId,
-        scope: "activity",
-        token: activityToken,
-      },
-    ])
+
+    const creation = await db.transaction(async (tx) => {
+      const membership = await lockOrganizationMembership(tx, { orgId, userId: parseUserId(user.id) }, "update")
+      if (!membership) {
+        return { ok: false as const, status: 400 as const, body: { error: "organization_unavailable" } }
+      }
+
+      if (!memberMayCreateWorker(membership.role, input.destination)) {
+        return {
+          ok: false as const,
+          status: 403 as const,
+          body: { error: "forbidden", message: "Only workspace owners can create cloud workers." },
+        }
+      }
+
+      if (input.destination === "cloud") {
+        const workerLimit = await getOrganizationLimitStatus(orgId, "workers")
+        if (workerLimit.exceeded) {
+          return {
+            ok: false as const,
+            status: 409 as const,
+            body: {
+              error: "org_limit_reached",
+              limitType: "workers",
+              limit: workerLimit.limit,
+              currentCount: workerLimit.currentCount,
+              message: `This workspace currently supports up to ${workerLimit.limit} workers. Contact support to increase the limit.`,
+            },
+          }
+        }
+      }
+
+      await tx.insert(WorkerTable).values({
+        id: workerId,
+        org_id: orgId,
+        created_by_user_id: user.id,
+        name: input.name,
+        description: input.description,
+        destination: input.destination,
+        status: workerStatus,
+        image_version: input.imageVersion,
+        workspace_path: input.workspacePath,
+        sandbox_backend: input.sandboxBackend,
+      })
+
+      await tx.insert(WorkerTokenTable).values([
+        {
+          id: createDenTypeId("workerToken"),
+          worker_id: workerId,
+          scope: "host",
+          token: hostToken,
+        },
+        {
+          id: createDenTypeId("workerToken"),
+          worker_id: workerId,
+          scope: "client",
+          token: clientToken,
+        },
+        {
+          id: createDenTypeId("workerToken"),
+          worker_id: workerId,
+          scope: "activity",
+          token: activityToken,
+        },
+      ])
+
+      return { ok: true as const }
+    })
+
+    if (!creation.ok) {
+      return c.json(creation.body, creation.status)
+    }
 
     if (input.destination === "cloud") {
       void continueCloudProvisioning({
@@ -396,11 +426,12 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
     describeRoute({
       tags: ["Workers"],
       summary: "Get worker connection tokens",
-      description: "Returns connection tokens and the resolved OpenWork connect URL for an existing worker.",
+      description: "Returns connection tokens and the resolved OpenWork connect URL for an existing worker. Cloud worker tokens are only returned to workspace owners.",
       responses: {
         200: jsonResponse("Worker connection tokens returned successfully.", workerTokensResponseSchema),
         400: jsonResponse("The worker token path parameters were invalid.", invalidRequestSchema),
         401: jsonResponse("The caller must be signed in to request worker tokens.", unauthorizedSchema),
+        403: jsonResponse("Only workspace owners can request cloud worker tokens.", forbiddenSchema),
         404: jsonResponse("The worker could not be found.", notFoundSchema),
         409: jsonResponse("The worker is not ready to return connection tokens yet.", workerRuntimeUnavailableSchema),
       },
@@ -409,6 +440,7 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
     resolveUserOrganizationsMiddleware,
     paramValidator(workerIdParamSchema),
     async (c) => {
+    const user = c.get("user")
     const orgId = c.get("activeOrganizationId")
     const params = c.req.valid("param")
 
@@ -423,12 +455,15 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
       return c.json({ error: "worker_not_found" }, 404)
     }
 
-    const worker = await getWorkerByIdForOrg(workerId, orgId)
-    if (!worker) {
+    const access = await authorizeWorkerHostAccess({ workerId, orgId, userId: parseUserId(user.id) })
+    if (!access.ok) {
+      if (access.error === "forbidden") {
+        return c.json({ error: "forbidden", message: "Only workspace owners can request cloud worker tokens." }, 403)
+      }
       return c.json({ error: "worker_not_found" }, 404)
     }
 
-    const resolved = await getWorkerTokensAndConnect(worker)
+    const resolved = await getWorkerTokensAndConnect(access.worker, access.tokenRows)
     if ("error" in resolved && resolved.error) {
       return new Response(JSON.stringify(resolved.error.body), {
         status: resolved.error.status,
