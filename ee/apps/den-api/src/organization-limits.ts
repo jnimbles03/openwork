@@ -133,26 +133,24 @@ export function serializeOrganizationMetadata(metadata: OrganizationMetadataInpu
   return Object.keys(parsed).length > 0 ? JSON.stringify(parsed) : null
 }
 
-export async function getOrInitializeOrganizationMetadata(organizationId: OrganizationId) {
-  const rows = await db
-    .select({ metadata: OrganizationTable.metadata })
-    .from(OrganizationTable)
-    .where(eq(OrganizationTable.id, organizationId))
-    .limit(1)
+export type OrganizationTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
 
-  const { metadata, changed } = normalizeOrganizationMetadata(rows[0]?.metadata)
-  if (changed) {
-    await db
-      .update(OrganizationTable)
-      .set({ metadata })
-      .where(eq(OrganizationTable.id, organizationId))
-  }
-
-  return metadata
+export type OrganizationLimitStatus = {
+  metadata: OrganizationMetadata
+  currentCount: number
+  limit: number
+  exceeded: boolean
 }
 
-async function countOrganizationMembers(organizationId: OrganizationId) {
-  const rows = await db
+export class OrganizationNotFoundError extends Error {
+  constructor(readonly organizationId: OrganizationId) {
+    super(`organization_not_found: ${organizationId}`)
+    this.name = "OrganizationNotFoundError"
+  }
+}
+
+async function countOrganizationMembers(tx: OrganizationTransaction, organizationId: OrganizationId) {
+  const rows = await tx
     .select({ count: sql<number>`count(*)` })
     .from(MemberTable)
     .where(eq(MemberTable.organizationId, organizationId))
@@ -160,8 +158,8 @@ async function countOrganizationMembers(organizationId: OrganizationId) {
   return Number(rows[0]?.count ?? 0)
 }
 
-async function countPendingOrganizationInvitations(organizationId: OrganizationId) {
-  const rows = await db
+async function countPendingOrganizationInvitations(tx: OrganizationTransaction, organizationId: OrganizationId) {
+  const rows = await tx
     .select({ count: sql<number>`count(*)` })
     .from(InvitationTable)
     .where(and(eq(InvitationTable.organizationId, organizationId), eq(InvitationTable.status, "pending"), gt(InvitationTable.expiresAt, new Date())))
@@ -169,8 +167,8 @@ async function countPendingOrganizationInvitations(organizationId: OrganizationI
   return Number(rows[0]?.count ?? 0)
 }
 
-async function countOrganizationWorkers(organizationId: OrganizationId) {
-  const rows = await db
+async function countOrganizationWorkers(tx: OrganizationTransaction, organizationId: OrganizationId) {
+  const rows = await tx
     .select({ count: sql<number>`count(*)` })
     .from(WorkerTable)
     .where(eq(WorkerTable.org_id, organizationId))
@@ -178,19 +176,56 @@ async function countOrganizationWorkers(organizationId: OrganizationId) {
   return Number(rows[0]?.count ?? 0)
 }
 
-export async function getOrganizationLimitStatus(organizationId: OrganizationId, limitType: OrganizationLimitType) {
-  const metadata = await getOrInitializeOrganizationMetadata(organizationId)
-  const currentCount =
-    limitType === "members"
-      ? (await countOrganizationMembers(organizationId)) + (await countPendingOrganizationInvitations(organizationId))
-      : await countOrganizationWorkers(organizationId)
+/**
+ * Runs `run` in a transaction that holds a row lock on the organization.
+ * Every write that adds a member, a pending invitation, or a worker must go
+ * through this lock so that the count read by `checkLimit` cannot change
+ * before the caller's insert commits. The lock is taken before any other read
+ * in the transaction so InnoDB's snapshot starts after the previous holder
+ * committed.
+ */
+export async function withOrganizationLimitLock<T>(
+  organizationId: OrganizationId,
+  run: (
+    tx: OrganizationTransaction,
+    checkLimit: (limitType: OrganizationLimitType) => Promise<OrganizationLimitStatus>,
+  ) => Promise<T>,
+): Promise<T> {
+  return db.transaction(async (tx) => {
+    const rows = await tx
+      .select({ metadata: OrganizationTable.metadata })
+      .from(OrganizationTable)
+      .where(eq(OrganizationTable.id, organizationId))
+      .limit(1)
+      .for("update")
 
-  const limit = metadata.limits[limitType]
+    if (!rows[0]) {
+      throw new OrganizationNotFoundError(organizationId)
+    }
 
-  return {
-    metadata,
-    currentCount,
-    limit,
-    exceeded: currentCount >= limit,
-  }
+    const { metadata, changed } = normalizeOrganizationMetadata(rows[0].metadata)
+    if (changed) {
+      await tx
+        .update(OrganizationTable)
+        .set({ metadata })
+        .where(eq(OrganizationTable.id, organizationId))
+    }
+
+    const checkLimit = async (limitType: OrganizationLimitType): Promise<OrganizationLimitStatus> => {
+      const currentCount =
+        limitType === "members"
+          ? (await countOrganizationMembers(tx, organizationId)) + (await countPendingOrganizationInvitations(tx, organizationId))
+          : await countOrganizationWorkers(tx, organizationId)
+      const limit = metadata.limits[limitType]
+
+      return {
+        metadata,
+        currentCount,
+        limit,
+        exceeded: currentCount >= limit,
+      }
+    }
+
+    return run(tx, checkLimit)
+  })
 }

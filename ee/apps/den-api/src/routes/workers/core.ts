@@ -7,7 +7,7 @@ import { z } from "zod"
 import { db } from "../../db.js"
 import { jsonValidator, paramValidator, queryValidator, requireUserMiddleware, resolveUserOrganizationsMiddleware } from "../../middleware/index.js"
 import { denTypeIdSchema, emptyResponse, forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
-import { getOrganizationLimitStatus } from "../../organization-limits.js"
+import { withOrganizationLimitLock } from "../../organization-limits.js"
 import type { WorkerRouteVariables } from "./shared.js"
 import {
   continueCloudProvisioning,
@@ -189,34 +189,41 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
       return c.json({ error: "workspace_path_required" }, 400)
     }
 
-    if (input.destination === "cloud") {
-      const workerLimit = await getOrganizationLimitStatus(orgId, "workers")
-      if (workerLimit.exceeded) {
-        return c.json({
-          error: "org_limit_reached",
-          limitType: "workers",
-          limit: workerLimit.limit,
-          currentCount: workerLimit.currentCount,
-          message: `This workspace currently supports up to ${workerLimit.limit} workers. Contact support to increase the limit.`,
-        }, 409)
-      }
-    }
-
     const workerId = createDenTypeId("worker")
     const workerStatus = input.destination === "cloud" ? "provisioning" : "healthy"
 
-    await db.insert(WorkerTable).values({
-      id: workerId,
-      org_id: orgId,
-      created_by_user_id: user.id,
-      name: input.name,
-      description: input.description,
-      destination: input.destination,
-      status: workerStatus,
-      image_version: input.imageVersion,
-      workspace_path: input.workspacePath,
-      sandbox_backend: input.sandboxBackend,
+    const workerLimit = await withOrganizationLimitLock(orgId, async (tx, checkLimit) => {
+      if (input.destination === "cloud") {
+        const status = await checkLimit("workers")
+        if (status.exceeded) {
+          return status
+        }
+      }
+
+      await tx.insert(WorkerTable).values({
+        id: workerId,
+        org_id: orgId,
+        created_by_user_id: user.id,
+        name: input.name,
+        description: input.description,
+        destination: input.destination,
+        status: workerStatus,
+        image_version: input.imageVersion,
+        workspace_path: input.workspacePath,
+        sandbox_backend: input.sandboxBackend,
+      })
+      return null
     })
+
+    if (workerLimit) {
+      return c.json({
+        error: "org_limit_reached",
+        limitType: "workers",
+        limit: workerLimit.limit,
+        currentCount: workerLimit.currentCount,
+        message: `This workspace currently supports up to ${workerLimit.limit} workers. Contact support to increase the limit.`,
+      }, 409)
+    }
 
     const hostToken = token()
     const clientToken = token()

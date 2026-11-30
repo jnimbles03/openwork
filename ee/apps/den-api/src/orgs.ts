@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray } from "@openwork-ee/den-db/drizzle"
+import { and, asc, eq, gt, inArray } from "@openwork-ee/den-db/drizzle"
 import {
   AuthSessionTable,
   AuthUserTable,
@@ -12,7 +12,7 @@ import {
 import { normalizeDesktopAppRestrictions, type DesktopAppRestrictions } from "@openwork/types/den/desktop-app-restrictions"
 import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
 import { db } from "./db.js"
-import { DEFAULT_ORGANIZATION_LIMITS, normalizeOrganizationMetadata, serializeOrganizationMetadata } from "./organization-limits.js"
+import { DEFAULT_ORGANIZATION_LIMITS, normalizeOrganizationMetadata, serializeOrganizationMetadata, withOrganizationLimitLock, type OrganizationTransaction } from "./organization-limits.js"
 import { denDefaultDynamicOrganizationRoles, denOrganizationStaticRoles } from "./organization-access.js"
 
 type UserId = typeof AuthUserTable.$inferSelect.id
@@ -346,12 +346,12 @@ export async function listAssignableRoles(orgId: OrgId) {
   return new Set(rows.map((row) => row.role))
 }
 
-async function insertMemberIfMissing(input: {
+async function insertMemberIfMissing(tx: OrganizationTransaction, input: {
   organizationId: OrgId
   userId: UserId
   role: string
 }) {
-  const existing = await db
+  const existing = await tx
     .select()
     .from(MemberTable)
     .where(and(eq(MemberTable.organizationId, input.organizationId), eq(MemberTable.userId, input.userId)))
@@ -361,14 +361,14 @@ async function insertMemberIfMissing(input: {
     return existing[0]
   }
 
-  await db.insert(MemberTable).values({
+  await tx.insert(MemberTable).values({
     id: createDenTypeId("member"),
     organizationId: input.organizationId,
     userId: input.userId,
     role: input.role,
   })
 
-  const created = await db
+  const created = await tx
     .select()
     .from(MemberTable)
     .where(and(eq(MemberTable.organizationId, input.organizationId), eq(MemberTable.userId, input.userId)))
@@ -385,42 +385,65 @@ async function acceptInvitation(invitation: InvitationRow, userId: UserId) {
   const availableRoles = await listAssignableRoles(invitation.organizationId)
   const role = normalizeAssignableRole(invitation.role, availableRoles)
 
-  const member = await insertMemberIfMissing({
-    organizationId: invitation.organizationId,
-    userId,
-    role,
-  })
-
-  if (invitation.teamId) {
-    const teams = await db
-      .select({ id: TeamTable.id })
-      .from(TeamTable)
-      .where(eq(TeamTable.id, invitation.teamId))
+  return withOrganizationLimitLock(invitation.organizationId, async (tx) => {
+    // The invitation's pending, unexpired row is the seat reservation; re-read
+    // it under the organization lock so a canceled or expired seat that was
+    // already handed to another invite cannot be turned into a member.
+    const reserved = await tx
+      .select({ id: InvitationTable.id })
+      .from(InvitationTable)
+      .where(
+        and(
+          eq(InvitationTable.id, invitation.id),
+          eq(InvitationTable.organizationId, invitation.organizationId),
+          eq(InvitationTable.status, "pending"),
+          gt(InvitationTable.expiresAt, new Date()),
+        ),
+      )
       .limit(1)
+      .for("update")
 
-    if (teams[0]) {
-      const existingTeamMember = await db
-        .select({ id: TeamMemberTable.id })
-        .from(TeamMemberTable)
-        .where(and(eq(TeamMemberTable.teamId, invitation.teamId), eq(TeamMemberTable.orgMembershipId, member.id)))
+    if (!reserved[0]) {
+      return null
+    }
+
+    const member = await insertMemberIfMissing(tx, {
+      organizationId: invitation.organizationId,
+      userId,
+      role,
+    })
+
+    if (invitation.teamId) {
+      const teams = await tx
+        .select({ id: TeamTable.id })
+        .from(TeamTable)
+        .where(eq(TeamTable.id, invitation.teamId))
         .limit(1)
 
-      if (!existingTeamMember[0]) {
-        await db.insert(TeamMemberTable).values({
-          id: createDenTypeId("teamMember"),
-          teamId: invitation.teamId,
-          orgMembershipId: member.id,
-        })
+      if (teams[0]) {
+        const existingTeamMember = await tx
+          .select({ id: TeamMemberTable.id })
+          .from(TeamMemberTable)
+          .where(and(eq(TeamMemberTable.teamId, invitation.teamId), eq(TeamMemberTable.orgMembershipId, member.id)))
+          .limit(1)
+
+        if (!existingTeamMember[0]) {
+          await tx.insert(TeamMemberTable).values({
+            id: createDenTypeId("teamMember"),
+            teamId: invitation.teamId,
+            orgMembershipId: member.id,
+          })
+        }
       }
     }
-  }
 
-  await db
-    .update(InvitationTable)
-    .set({ status: "accepted" })
-    .where(eq(InvitationTable.id, invitation.id))
+    await tx
+      .update(InvitationTable)
+      .set({ status: "accepted" })
+      .where(eq(InvitationTable.id, invitation.id))
 
-  return member
+    return member
+  })
 }
 
 export async function acceptInvitationForUser(input: {
@@ -458,6 +481,10 @@ export async function acceptInvitationForUser(input: {
   }
 
   const member = await acceptInvitation(invitation, input.userId)
+  if (!member) {
+    return null
+  }
+
   return {
     invitation,
     member,
