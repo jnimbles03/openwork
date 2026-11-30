@@ -2,9 +2,9 @@ import type { Hono } from "hono"
 import { describeRoute } from "hono-openapi"
 import { z } from "zod"
 import { jsonValidator, paramValidator, requireUserMiddleware, resolveUserOrganizationsMiddleware } from "../../middleware/index.js"
-import { invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
+import { forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
 import type { WorkerRouteVariables } from "./shared.js"
-import { fetchWorkerRuntimeJson, getWorkerByIdForOrg, parseWorkerIdParam, workerIdParamSchema } from "./shared.js"
+import { authorizeWorkerHostAccess, fetchWorkerRuntimeJson, getWorkerByIdForOrg, parseUserId, parseWorkerIdParam, workerIdParamSchema } from "./shared.js"
 
 const workerRuntimeResponseSchema = z.object({}).passthrough().meta({ ref: "WorkerRuntimeResponse" })
 
@@ -69,6 +69,7 @@ export function registerWorkerRuntimeRoutes<T extends { Variables: WorkerRouteVa
         200: jsonResponse("Worker runtime upgrade request completed successfully.", workerRuntimeResponseSchema),
         400: jsonResponse("The runtime upgrade request was invalid.", invalidRequestSchema),
         401: jsonResponse("The caller must be signed in to upgrade a worker runtime.", unauthorizedSchema),
+        403: jsonResponse("Only workspace owners can upgrade a cloud worker runtime.", forbiddenSchema),
         404: jsonResponse("The worker could not be found.", notFoundSchema),
       },
     }),
@@ -77,6 +78,7 @@ export function registerWorkerRuntimeRoutes<T extends { Variables: WorkerRouteVa
     paramValidator(workerIdParamSchema),
     jsonValidator(z.object({}).passthrough()),
     async (c) => {
+    const user = c.get("user")
     const orgId = c.get("activeOrganizationId")
     const params = c.req.valid("param")
     const body = c.req.valid("json")
@@ -92,16 +94,20 @@ export function registerWorkerRuntimeRoutes<T extends { Variables: WorkerRouteVa
       return c.json({ error: "worker_not_found" }, 404)
     }
 
-    const worker = await getWorkerByIdForOrg(workerId, orgId)
-    if (!worker) {
+    const access = await authorizeWorkerHostAccess({ workerId, orgId, userId: parseUserId(user.id) })
+    if (!access.ok) {
+      if (access.error === "forbidden") {
+        return c.json({ error: "forbidden", message: "Only workspace owners can upgrade a cloud worker runtime." }, 403)
+      }
       return c.json({ error: "worker_not_found" }, 404)
     }
 
     const runtime = await fetchWorkerRuntimeJson({
-      workerId: worker.id,
+      workerId: access.worker.id,
       path: "/runtime/upgrade",
       method: "POST",
       body,
+      authorizedTokenRows: access.tokenRows,
     })
 
     return new Response(JSON.stringify(runtime.payload), {
