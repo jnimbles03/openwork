@@ -141,7 +141,7 @@ async function waitForHealth(
 
   while (Date.now() - startedAt < timeoutMs) {
     try {
-      const response = await fetch(healthUrl, { method: "GET" })
+      const response = await fetch(healthUrl, { method: "GET", redirect: "manual" })
       if (response.ok) {
         return
       }

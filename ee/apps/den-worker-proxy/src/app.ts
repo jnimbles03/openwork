@@ -213,6 +213,31 @@ function targetUrl(baseUrl: string, requestUrl: string, workerId: WorkerId) {
   return `${baseUrl.replace(/\/+$/, "")}${suffix}${current.search}`
 }
 
+// Only redirects that stay inside the sandbox are passed on, rewritten onto the
+// proxy path so callers never see another host or the signed preview URL.
+function proxiedLocation(location: string, upstreamUrl: string, baseUrl: string, workerId: WorkerId) {
+  let resolved: URL
+  let base: URL
+  try {
+    resolved = new URL(location, upstreamUrl)
+    base = new URL(baseUrl)
+  } catch {
+    return null
+  }
+
+  if (resolved.origin !== base.origin) {
+    return null
+  }
+
+  const basePath = base.pathname.replace(/\/+$/, "")
+  if (basePath && resolved.pathname !== basePath && !resolved.pathname.startsWith(`${basePath}/`)) {
+    return null
+  }
+
+  const suffix = resolved.pathname.slice(basePath.length) || "/"
+  return `/${encodeURIComponent(workerId)}${suffix}${resolved.search}${resolved.hash}`
+}
+
 async function getSignedPreviewUrl(workerId: WorkerId) {
   const rows = await db
     .select()
@@ -288,9 +313,10 @@ async function proxyRequest(workerId: WorkerId, request: Request) {
     })
   }
 
+  const upstreamUrl = targetUrl(baseUrl, request.url, workerId)
   let upstream: Response
   try {
-    upstream = await fetch(targetUrl(baseUrl, request.url, workerId), {
+    upstream = await fetch(upstreamUrl, {
       method: request.method,
       headers: stripProxyHeaders(request.headers),
       body: request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer(),
@@ -315,6 +341,14 @@ async function proxyRequest(workerId: WorkerId, request: Request) {
   headers.delete("content-length")
   headers.delete("set-cookie")
   headers.delete("vary")
+  const location = upstream.headers.get("location")
+  headers.delete("location")
+  if (location) {
+    const rewritten = proxiedLocation(location, upstreamUrl, baseUrl, workerId)
+    if (rewritten) {
+      headers.set("location", rewritten)
+    }
+  }
   noCacheHeaders(headers)
   applyPublicCorsHeaders(headers, request)
 
