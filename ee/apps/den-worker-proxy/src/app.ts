@@ -1,6 +1,7 @@
 import "./load-env.js"
 import { Daytona } from "@daytonaio/sdk"
-import { Hono } from "hono"
+import { getConnInfo } from "@hono/node-server/conninfo"
+import { Hono, type Context } from "hono"
 import { and, eq, isNull } from "@openwork-ee/den-db/drizzle"
 import { createDenDb, DaytonaSandboxTable, RateLimitTable, WorkerTokenTable } from "@openwork-ee/den-db"
 import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid"
@@ -85,10 +86,37 @@ function stripProxyHeaders(input: Headers) {
   return headers
 }
 
-function readClientIp(request: Request) {
-  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
-  const realIp = request.headers.get("x-real-ip")?.trim()
-  return forwarded || realIp || "unknown"
+function readSocketAddress(c: Context) {
+  try {
+    return getConnInfo(c).remote.address?.trim() || null
+  } catch {
+    return null
+  }
+}
+
+// Only addresses written by this process's own socket or by configured trusted proxies
+// may select a rate-limit bucket; anything the caller can set would let it mint new buckets.
+function readClientIp(c: Context) {
+  const { header, trustedProxyHops } = env.clientIp
+
+  if (header) {
+    const value = c.req.raw.headers.get(header)?.trim()
+    if (value) {
+      return value
+    }
+  }
+
+  if (trustedProxyHops > 0) {
+    const hops = (c.req.raw.headers.get("x-forwarded-for") ?? "")
+      .split(",")
+      .map((value) => value.trim())
+      .filter(Boolean)
+    if (hops.length > 0) {
+      return hops[Math.max(0, hops.length - trustedProxyHops)]
+    }
+  }
+
+  return readSocketAddress(c) ?? "unknown"
 }
 
 function readBearerToken(request: Request) {
@@ -188,11 +216,11 @@ async function resolveWorkerTokenScope(workerId: WorkerId, request: Request): Pr
 
 async function enforceProxyRateLimit(input: {
   workerId: WorkerId
-  request: Request
+  context: Context
   tokenScope: WorkerTokenScope | null
 }) {
-  const method = input.request.method.toUpperCase()
-  const ip = readClientIp(input.request)
+  const method = input.context.req.raw.method.toUpperCase()
+  const ip = readClientIp(input.context)
   const authState = input.tokenScope ?? "anonymous"
   const limit = method === "GET" || method === "HEAD"
     ? input.tokenScope
@@ -367,7 +395,7 @@ app.all("*", async (c) => {
 
     const rateLimit = await enforceProxyRateLimit({
       workerId: normalizedWorkerId,
-      request: c.req.raw,
+      context: c,
       tokenScope,
     })
     if (!rateLimit.allowed) {
