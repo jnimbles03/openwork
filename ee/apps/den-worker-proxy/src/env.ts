@@ -12,8 +12,19 @@ const EnvSchema = z.object({
   DAYTONA_TARGET: z.string().optional(),
   DAYTONA_OPENWORK_PORT: z.string().optional(),
   DAYTONA_SIGNED_PREVIEW_EXPIRES_SECONDS: z.string().optional(),
+  WORKER_PROXY_TRUSTED_PROXY_HOPS: z.string().regex(/^\d+$/, "must be a non-negative integer").optional(),
+  WORKER_PROXY_CLIENT_IP_HEADER: z.string().optional(),
 }).superRefine((value, ctx) => {
   const inferredMode = value.DB_MODE ?? (value.DATABASE_URL ? "mysql" : "planetscale")
+
+  const clientIpHeader = value.WORKER_PROXY_CLIENT_IP_HEADER?.trim().toLowerCase()
+  if (clientIpHeader === "x-forwarded-for" || clientIpHeader === "forwarded") {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      message: "use WORKER_PROXY_TRUSTED_PROXY_HOPS for X-Forwarded-For; it carries caller-supplied entries",
+      path: ["WORKER_PROXY_CLIENT_IP_HEADER"],
+    })
+  }
 
   if (inferredMode === "mysql" && !value.DATABASE_URL) {
     ctx.addIssue({
@@ -63,5 +74,13 @@ export const env = {
     target: optionalString(parsed.DAYTONA_TARGET),
     openworkPort: Number(parsed.DAYTONA_OPENWORK_PORT ?? "8787"),
     signedPreviewExpiresSeconds: Number(parsed.DAYTONA_SIGNED_PREVIEW_EXPIRES_SECONDS ?? "86400"),
+  },
+  clientIp: {
+    // Number of reverse proxies in front of this service that append to X-Forwarded-For.
+    // 0 means X-Forwarded-For is ignored and the TCP peer address is used.
+    trustedProxyHops: Number(parsed.WORKER_PROXY_TRUSTED_PROXY_HOPS ?? "0"),
+    // A header the edge always overwrites with the client address (for example cf-connecting-ip).
+    // Leave unset unless every request reaches this service through that edge.
+    header: optionalString(parsed.WORKER_PROXY_CLIENT_IP_HEADER)?.toLowerCase(),
   },
 }
