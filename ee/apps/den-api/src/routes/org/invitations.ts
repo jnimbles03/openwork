@@ -8,7 +8,7 @@ import { db } from "../../db.js"
 import { DenEmailSendError, sendDenOrganizationInvitationEmail } from "../../email.js"
 import { jsonValidator, paramValidator, requireUserMiddleware, resolveOrganizationContextMiddleware } from "../../middleware/index.js"
 import { denTypeIdSchema, forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, successSchema, unauthorizedSchema } from "../../openapi.js"
-import { getOrganizationLimitStatus } from "../../organization-limits.js"
+import { withOrganizationLimitLock } from "../../organization-limits.js"
 import { isEmailAllowedForOrganization, listAssignableRoles } from "../../orgs.js"
 import type { OrgRouteVariables } from "./shared.js"
 import { buildInvitationLink, createInvitationId, ensureInviteManager, idParamSchema, normalizeRoleName } from "./shared.js"
@@ -94,65 +94,79 @@ export function registerOrgInvitationRoutes<T extends { Variables: OrgRouteVaria
       return c.json({ error: "invalid_role", message: "Choose one of the existing organization roles." }, 400)
     }
 
-    const existingMembers = await db
-      .select({ id: MemberTable.id })
-      .from(MemberTable)
-      .innerJoin(AuthUserTable, eq(MemberTable.userId, AuthUserTable.id))
-      .where(and(eq(MemberTable.organizationId, payload.organization.id), eq(AuthUserTable.email, email)))
-      .limit(1)
+    const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7)
+    const inviterId = normalizeDenTypeId("user", user.id)
 
-    if (existingMembers[0]) {
+    const reservation = await withOrganizationLimitLock(payload.organization.id, async (tx, checkLimit) => {
+      const existingMembers = await tx
+        .select({ id: MemberTable.id })
+        .from(MemberTable)
+        .innerJoin(AuthUserTable, eq(MemberTable.userId, AuthUserTable.id))
+        .where(and(eq(MemberTable.organizationId, payload.organization.id), eq(AuthUserTable.email, email)))
+        .limit(1)
+
+      if (existingMembers[0]) {
+        return { outcome: "member_exists" as const }
+      }
+
+      const existingInvitation = await tx
+        .select({ id: InvitationTable.id })
+        .from(InvitationTable)
+        .where(
+          and(
+            eq(InvitationTable.organizationId, payload.organization.id),
+            eq(InvitationTable.email, email),
+            eq(InvitationTable.status, "pending"),
+            gt(InvitationTable.expiresAt, new Date()),
+          ),
+        )
+        .limit(1)
+
+      if (existingInvitation[0]) {
+        await tx
+          .update(InvitationTable)
+          .set({ role, inviterId, expiresAt })
+          .where(eq(InvitationTable.id, existingInvitation[0].id))
+        return { outcome: "refreshed" as const, invitationId: existingInvitation[0].id }
+      }
+
+      const memberLimit = await checkLimit("members")
+      if (memberLimit.exceeded) {
+        return { outcome: "limit_reached" as const, memberLimit }
+      }
+
+      const invitationId = createInvitationId()
+      await tx.insert(InvitationTable).values({
+        id: invitationId,
+        organizationId: payload.organization.id,
+        email,
+        role,
+        status: "pending",
+        inviterId,
+        expiresAt,
+      })
+      return { outcome: "created" as const, invitationId }
+    })
+
+    if (reservation.outcome === "member_exists") {
       return c.json({
         error: "member_exists",
         message: "That email address is already a member of this organization.",
       }, 409)
     }
 
-    const existingInvitation = await db
-      .select()
-      .from(InvitationTable)
-      .where(
-        and(
-          eq(InvitationTable.organizationId, payload.organization.id),
-          eq(InvitationTable.email, email),
-          eq(InvitationTable.status, "pending"),
-          gt(InvitationTable.expiresAt, new Date()),
-        ),
-      )
-      .limit(1)
-
-    if (!existingInvitation[0]) {
-      const memberLimit = await getOrganizationLimitStatus(payload.organization.id, "members")
-      if (memberLimit.exceeded) {
-        return c.json({
-          error: "org_limit_reached",
-          limitType: "members",
-          limit: memberLimit.limit,
-          currentCount: memberLimit.currentCount,
-          message: `This workspace currently supports up to ${memberLimit.limit} members. Contact support to increase the limit.`,
-        }, 409)
-      }
+    if (reservation.outcome === "limit_reached") {
+      const { memberLimit } = reservation
+      return c.json({
+        error: "org_limit_reached",
+        limitType: "members",
+        limit: memberLimit.limit,
+        currentCount: memberLimit.currentCount,
+        message: `This workspace currently supports up to ${memberLimit.limit} members. Contact support to increase the limit.`,
+      }, 409)
     }
 
-    const expiresAt = new Date(Date.now() + 1000 * 60 * 60 * 24 * 7)
-    const invitationId = existingInvitation[0]?.id ?? createInvitationId()
-
-    if (existingInvitation[0]) {
-      await db
-        .update(InvitationTable)
-        .set({ role, inviterId: normalizeDenTypeId("user", user.id), expiresAt })
-        .where(eq(InvitationTable.id, existingInvitation[0].id))
-    } else {
-      await db.insert(InvitationTable).values({
-        id: invitationId,
-        organizationId: payload.organization.id,
-        email,
-        role,
-        status: "pending",
-        inviterId: normalizeDenTypeId("user", user.id),
-        expiresAt,
-      })
-    }
+    const { invitationId } = reservation
 
     try {
       await sendDenOrganizationInvitationEmail({
@@ -189,7 +203,7 @@ export function registerOrgInvitationRoutes<T extends { Variables: OrgRouteVaria
       throw error
     }
 
-    return c.json({ invitationId, email, role, expiresAt }, existingInvitation[0] ? 200 : 201)
+    return c.json({ invitationId, email, role, expiresAt }, reservation.outcome === "refreshed" ? 200 : 201)
     },
   )
 

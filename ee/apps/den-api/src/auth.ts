@@ -264,6 +264,19 @@ export const auth = betterAuth({
             normalizeDenTypeId("organization", organization.id),
           );
         },
+        // Invitations reserve member seats under the organization lock in
+        // organization-limits.ts; Better Auth's own invite/accept endpoints
+        // would write outside that lock and past the workspace member cap.
+        beforeCreateInvitation: async () => {
+          throw new APIError("FORBIDDEN", {
+            message: "Use POST /v1/invitations to invite organization members.",
+          });
+        },
+        beforeAcceptInvitation: async () => {
+          throw new APIError("FORBIDDEN", {
+            message: "Use POST /v1/orgs/invitations/accept to accept organization invitations.",
+          });
+        },
         beforeRemoveMember: async ({ member }) => {
           if (hasRole(member.role, "owner")) {
             throw new APIError("BAD_REQUEST", {
