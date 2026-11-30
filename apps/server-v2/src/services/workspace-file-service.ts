@@ -9,6 +9,7 @@ import type { RuntimeService } from "./runtime-service.js";
 import type { ConfigMaterializationService } from "./config-materialization-service.js";
 import { RouteError } from "../http.js";
 import { requestRemoteOpenwork, requestRemoteOpenworkRaw, resolveRemoteWorkspaceTarget } from "../adapters/remote-openwork.js";
+import { assertClientMayMoveToPath, assertClientMayWritePath, resolveClientMoveTarget, resolveClientWriteTarget } from "./opencode-load-policy.js";
 
 const FILE_SESSION_DEFAULT_TTL_MS = 15 * 60 * 1000;
 const FILE_SESSION_MIN_TTL_MS = 30 * 1000;
@@ -1072,7 +1073,7 @@ export function createWorkspaceFileService(input: {
       return { bytes: file.size, path: relativePath };
     },
 
-    async writeSimpleContent(workspaceId: string, inputValue: { baseUpdatedAt?: number | null; content: string; force?: boolean; path: string }) {
+    async writeSimpleContent(workspaceId: string, inputValue: { baseUpdatedAt?: number | null; content: string; force?: boolean; path: string }, options?: { hostScope?: boolean }) {
       const workspaceRecord = resolveWorkspaceRecordOrThrow(input.repositories, workspaceId);
       if (workspaceRecord.kind === "remote") {
         const remote = getRemoteWorkspacePath(workspaceRecord, "/files/content");
@@ -1089,7 +1090,9 @@ export function createWorkspaceFileService(input: {
       if (!/\.(md|mdx|markdown)$/i.test(relativePath)) {
         throw new RouteError(400, "invalid_request", "Only markdown files are supported by the simple content routes.");
       }
-      const absolutePath = resolveSafeChildPath(resolveWorkspaceRoot(workspace), relativePath);
+      const workspaceRoot = resolveWorkspaceRoot(workspace);
+      const lexicalPath = resolveSafeChildPath(workspaceRoot, relativePath);
+      const absolutePath = options?.hostScope === false ? resolveClientWriteTarget(workspaceRoot, relativePath, lexicalPath) : lexicalPath;
       const before = fs.existsSync(absolutePath) ? fs.statSync(absolutePath) : null;
       if (before && !before.isFile()) {
         throw new RouteError(400, "invalid_request", "Path must point to a file.");
@@ -1109,9 +1112,15 @@ export function createWorkspaceFileService(input: {
       return { bytes: Buffer.byteLength(inputValue.content, "utf8"), path: relativePath, revision: fileRevision(after), updatedAt: after.mtimeMs };
     },
 
-    async writeWorkspaceFiles(workspaceId: string, sessionId: string, actorKey: string, actorKind: "client" | "host", writes: unknown) {
+    async writeWorkspaceFiles(workspaceId: string, sessionId: string, actorKey: string, actorKind: "client" | "host", writes: unknown, options?: { hostScope?: boolean }) {
+      const hostScope = options?.hostScope ?? actorKind === "host";
       const workspaceRecord = resolveWorkspaceRecordOrThrow(input.repositories, workspaceId);
       if (workspaceRecord.kind === "remote") {
+        if (!hostScope) {
+          for (const write of parseBatchWriteList(writes)) {
+            assertClientMayWritePath(write.path);
+          }
+        }
         const remote = getRemoteWorkspacePath(workspaceRecord, `/file-sessions/${encodeURIComponent(sessionId)}/write-batch`);
         return requestRemoteOpenwork<{ cursor: number; items: Array<Record<string, unknown>> }>({
           body: { writes },
@@ -1125,10 +1134,25 @@ export function createWorkspaceFileService(input: {
       if (!session.canWrite) {
         throw new HTTPException(403, { message: "File session is read-only." });
       }
-      const items: Array<Record<string, unknown>> = [];
-      for (const write of parseBatchWriteList(writes)) {
+      const planned = parseBatchWriteList(writes).map((write) => {
         try {
-          const absolutePath = resolveSafeChildPath(workspaceRoot, write.path);
+          const lexicalPath = resolveSafeChildPath(workspaceRoot, write.path);
+          const absolutePath = hostScope ? lexicalPath : resolveClientWriteTarget(workspaceRoot, write.path, lexicalPath);
+          return { ...write, absolutePath, error: null };
+        } catch (error) {
+          if (error instanceof HTTPException) {
+            throw error;
+          }
+          return { ...write, absolutePath: null, error };
+        }
+      });
+      const items: Array<Record<string, unknown>> = [];
+      for (const write of planned) {
+        try {
+          if (!write.absolutePath) {
+            throw write.error;
+          }
+          const absolutePath = write.absolutePath;
           const bytes = Buffer.from(write.contentBase64, "base64");
           if (bytes.byteLength > FILE_SESSION_MAX_FILE_BYTES) {
             items.push({ code: "file_too_large", maxBytes: FILE_SESSION_MAX_FILE_BYTES, message: "File exceeds size limit", ok: false, path: write.path, size: bytes.byteLength });
@@ -1155,9 +1179,17 @@ export function createWorkspaceFileService(input: {
       return { cursor: fileSessions.listWorkspaceEvents(workspaceId, Number.MAX_SAFE_INTEGER).cursor, items };
     },
 
-    async workspaceFileOperations(workspaceId: string, sessionId: string, actorKey: string, actorKind: "client" | "host", operations: unknown) {
+    async workspaceFileOperations(workspaceId: string, sessionId: string, actorKey: string, actorKind: "client" | "host", operations: unknown, options?: { hostScope?: boolean }) {
+      const hostScope = options?.hostScope ?? actorKind === "host";
       const workspaceRecord = resolveWorkspaceRecordOrThrow(input.repositories, workspaceId);
       if (workspaceRecord.kind === "remote") {
+        if (!hostScope) {
+          for (const operation of parseOperations(operations)) {
+            if (String(operation.type ?? "").trim() === "rename") {
+              assertClientMayMoveToPath(normalizeWorkspaceRelativePath(String(operation.to ?? ""), { allowSubdirs: true }));
+            }
+          }
+        }
         const remote = getRemoteWorkspacePath(workspaceRecord, `/file-sessions/${encodeURIComponent(sessionId)}/operations`);
         return requestRemoteOpenwork<{ cursor: number; items: Array<Record<string, unknown>> }>({
           body: { operations },
@@ -1202,11 +1234,12 @@ export function createWorkspaceFileService(input: {
             const from = normalizeWorkspaceRelativePath(String(operation.from ?? ""), { allowSubdirs: true });
             const to = normalizeWorkspaceRelativePath(String(operation.to ?? ""), { allowSubdirs: true });
             const fromAbsolute = resolveSafeChildPath(workspaceRoot, from);
-            const toAbsolute = resolveSafeChildPath(workspaceRoot, to);
+            const lexicalTo = resolveSafeChildPath(workspaceRoot, to);
             if (!fs.existsSync(fromAbsolute)) {
               items.push({ code: "file_not_found", from, message: "Source path not found", ok: false, to, type });
               continue;
             }
+            const toAbsolute = hostScope ? lexicalTo : resolveClientMoveTarget(workspaceRoot, to, lexicalTo, fromAbsolute);
             fs.mkdirSync(path.dirname(toAbsolute), { recursive: true });
             fs.renameSync(fromAbsolute, toAbsolute);
             fileSessions.recordWorkspaceEvent({ path: from, toPath: to, type: "rename", workspaceId });
@@ -1217,6 +1250,9 @@ export function createWorkspaceFileService(input: {
           }
           items.push({ code: "invalid_operation", message: `Unsupported operation type: ${type}`, ok: false, type });
         } catch (error) {
+          if (error instanceof HTTPException) {
+            throw error;
+          }
           items.push({ code: "operation_failed", message: error instanceof Error ? error.message : "Operation failed", ok: false, type });
         }
       }

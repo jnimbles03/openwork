@@ -341,6 +341,8 @@ In OpenWork, the long-term direction is:
 
 This ensures the same UI flows work on desktop, mobile, and web clients, with approvals and auditing handled centrally.
 
+Server V2 has no interactive approval prompt, so writes that change what OpenCode loads as code require host scope (the host token): workspace and managed plugins, MCPs, and provider configs; OpenCode config patches beyond `permission`; raw OpenCode config writes; workspace imports that carry OpenCode config or portable files; and file-session writes or renames into `opencode.json(c)` or `.opencode/` outside `agents`, `commands`, `modes`, `skills`, and `openwork`. Client-token file writes are resolved to their real path and refused when that path leaves the workspace.
+
 ## OpenCode Integration (Exact SDK + APIs)
 
 OpenWork uses the official JavaScript/TypeScript SDK:
