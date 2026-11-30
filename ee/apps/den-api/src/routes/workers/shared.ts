@@ -85,6 +85,22 @@ function normalizeUrl(value: string): string {
   return value.trim().replace(/\/+$/, "")
 }
 
+// Worker hosts are user-controlled sandboxes, so a redirect could point the
+// control plane (and the worker credentials it sends) at any reachable address.
+async function fetchProvisionedWorker(url: string, init: RequestInit) {
+  const response = await fetch(url, { ...init, redirect: "manual" })
+  if (response.redirected || response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+    await response.body?.cancel().catch(() => undefined)
+    return null
+  }
+  return response
+}
+
+const workerRedirectRefusedPayload = {
+  error: "worker_runtime_redirect_refused",
+  message: "The worker runtime responded with a redirect, which is not allowed.",
+}
+
 function parseWorkspaceSelection(payload: unknown): { workspaceId: string; openworkUrl: string } | null {
   if (!isRecord(payload) || !Array.isArray(payload.items)) {
     return null
@@ -120,7 +136,7 @@ async function resolveConnectUrlFromWorker(instanceUrl: string, clientToken: str
   }
 
   try {
-    const response = await fetch(`${baseUrl}/workspaces`, {
+    const response = await fetchProvisionedWorker(`${baseUrl}/workspaces`, {
       method: "GET",
       headers: {
         Accept: "application/json",
@@ -128,7 +144,7 @@ async function resolveConnectUrlFromWorker(instanceUrl: string, clientToken: str
       },
     })
 
-    if (!response.ok) {
+    if (!response || !response.ok) {
       return null
     }
 
@@ -253,7 +269,7 @@ export async function fetchWorkerRuntimeJson(input: {
 
   for (const candidate of access.candidates) {
     try {
-      const response = await fetch(`${normalizeUrl(candidate)}${input.path}`, {
+      const response = await fetchProvisionedWorker(`${normalizeUrl(candidate)}${input.path}`, {
         method: input.method ?? "GET",
         headers: {
           Accept: "application/json",
@@ -262,6 +278,12 @@ export async function fetchWorkerRuntimeJson(input: {
         },
         body: input.body === undefined ? undefined : JSON.stringify(input.body),
       })
+
+      if (!response) {
+        lastStatus = 502
+        lastPayload = workerRedirectRefusedPayload
+        continue
+      }
 
       const text = await response.text()
       lastStatus = response.status

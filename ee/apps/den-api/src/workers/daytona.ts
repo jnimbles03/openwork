@@ -286,7 +286,7 @@ async function waitForHealth(url: string, timeoutMs: number, sandbox: Sandbox, s
 
   while (Date.now() - startedAt < timeoutMs) {
     try {
-      const response = await fetch(`${url.replace(/\/$/, "")}/health`, { method: "GET" })
+      const response = await fetch(`${url.replace(/\/$/, "")}/health`, { method: "GET", redirect: "manual" })
       if (response.ok) {
         return
       }
