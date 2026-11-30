@@ -115,8 +115,13 @@ export function createAuthService() {
     }
   }
 
+  function hasHostScope(actor: RequestActor) {
+    return !required || actor.kind === "host";
+  }
+
   return {
     getSummary,
+    hasHostScope,
     requireHost,
     requireVisibleRead,
     resolveActor,

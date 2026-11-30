@@ -41,6 +41,7 @@ import {
   workspaceSkillResponseSchema,
   workspaceSkillWriteSchema,
 } from "../schemas/managed.js";
+import { HOST_ONLY_MANAGED_KINDS, workspaceImportRequiresHost } from "../services/opencode-load-policy.js";
 import { routePaths } from "./route-paths.js";
 
 function parseJsonBody<T>(schema: { parse(input: unknown): T }, request: Request) {
@@ -57,6 +58,29 @@ function requireWorkspace(c: Context<AppBindings>) {
   const requestContext = requireVisible(c);
   const workspaceId = c.req.param("workspaceId") ?? "";
   return { requestContext, workspaceId };
+}
+
+function requireHostWorkspace(c: Context<AppBindings>) {
+  const requestContext = getRequestContext(c);
+  requestContext.services.auth.requireHost(requestContext.actor);
+  const workspaceId = c.req.param("workspaceId") ?? "";
+  return { requestContext, workspaceId };
+}
+
+function requireManagedWriteScope(c: Context<AppBindings>, kind: string) {
+  if (HOST_ONLY_MANAGED_KINDS.has(kind)) {
+    const requestContext = getRequestContext(c);
+    requestContext.services.auth.requireHost(requestContext.actor);
+    return requestContext;
+  }
+  return requireVisible(c);
+}
+
+function requireImportScope(c: Context<AppBindings>, payload: unknown) {
+  if (workspaceImportRequiresHost(payload)) {
+    return requireHostWorkspace(c);
+  }
+  return requireWorkspace(c);
 }
 
 function addCompatibilityRoute(
@@ -101,7 +125,7 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
         }, { includeInvalidRequest: true, includeUnauthorized: true }),
       }),
       async (c) => {
-        const requestContext = requireVisible(c);
+        const requestContext = requireManagedWriteScope(c, kind);
         const body = await parseJsonBody(managedItemWriteSchema, c.req.raw);
         return c.json(buildSuccessResponse(requestContext.requestId, requestContext.services.managed.createManaged(kind, body)));
       },
@@ -118,7 +142,7 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
         }, { includeInvalidRequest: true, includeNotFound: true, includeUnauthorized: true }),
       }),
       async (c) => {
-        const requestContext = requireVisible(c);
+        const requestContext = requireManagedWriteScope(c, kind);
         const itemId = c.req.param("itemId") ?? "";
         const body = await parseJsonBody(managedItemWriteSchema, c.req.raw);
         return c.json(buildSuccessResponse(requestContext.requestId, requestContext.services.managed.updateManaged(kind, itemId, body)));
@@ -136,7 +160,7 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
         }, { includeInvalidRequest: true, includeNotFound: true, includeUnauthorized: true }),
       }),
       async (c) => {
-        const requestContext = requireVisible(c);
+        const requestContext = requireManagedWriteScope(c, kind);
         const itemId = c.req.param("itemId") ?? "";
         const body = await parseJsonBody(managedAssignmentWriteSchema, c.req.raw);
         return c.json(buildSuccessResponse(requestContext.requestId, await requestContext.services.managed.updateAssignments(kind, itemId, body.workspaceIds)));
@@ -476,8 +500,9 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
       }, { includeInvalidRequest: true, includeUnauthorized: true }),
     }),
     async (c) => {
-      const { requestContext, workspaceId } = requireWorkspace(c);
+      requireVisible(c);
       const body = await parseJsonBody(workspaceImportWriteSchema, c.req.raw);
+      const { requestContext, workspaceId } = requireImportScope(c, body);
       return c.json(buildSuccessResponse(requestContext.requestId, await requestContext.services.managed.importWorkspace(workspaceId, body)));
     },
   );
@@ -543,7 +568,7 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
       }, { includeInvalidRequest: true, includeUnauthorized: true }),
     }),
     async (c) => {
-      const { requestContext, workspaceId } = requireWorkspace(c);
+      const { requestContext, workspaceId } = requireHostWorkspace(c);
       const body = await parseJsonBody(workspaceMcpWriteSchema, c.req.raw);
       return c.json(buildSuccessResponse(requestContext.requestId, await requestContext.services.managed.addWorkspaceMcp(workspaceId, body)));
     },
@@ -576,7 +601,7 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
       }, { includeInvalidRequest: true, includeUnauthorized: true }),
     }),
       async (c) => {
-        const { requestContext, workspaceId } = requireWorkspace(c);
+        const { requestContext, workspaceId } = requireHostWorkspace(c);
         const body = await parseJsonBody(workspacePluginWriteSchema, c.req.raw);
         return c.json(buildSuccessResponse(requestContext.requestId, await requestContext.services.managed.addWorkspacePlugin(workspaceId, body.spec)));
       },
@@ -655,7 +680,7 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
     return c.json({ items: requestContext.services.managed.listWorkspaceMcp(workspaceId) });
   });
   addCompatibilityRoute(app, "POST", "/workspace/:workspaceId/mcp", async (c) => {
-    const { requestContext, workspaceId } = requireWorkspace(c);
+    const { requestContext, workspaceId } = requireHostWorkspace(c);
     const body = await parseJsonBody(workspaceMcpWriteSchema, c.req.raw);
     return c.json(await requestContext.services.managed.addWorkspaceMcp(workspaceId, body));
   });
@@ -670,7 +695,7 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
     return c.json(requestContext.services.managed.listWorkspacePlugins(workspaceId));
   });
   addCompatibilityRoute(app, "POST", "/workspace/:workspaceId/plugins", async (c) => {
-    const { requestContext, workspaceId } = requireWorkspace(c);
+    const { requestContext, workspaceId } = requireHostWorkspace(c);
     const body = await parseJsonBody(workspacePluginWriteSchema, c.req.raw);
     return c.json(await requestContext.services.managed.addWorkspacePlugin(workspaceId, body.spec));
   });
@@ -758,7 +783,9 @@ export function registerManagedRoutes(app: Hono<AppBindings>) {
     return c.json(result);
   });
   addCompatibilityRoute(app, "POST", "/workspace/:workspaceId/import", async (c) => {
-    const { requestContext, workspaceId } = requireWorkspace(c);
-    return c.json(await requestContext.services.managed.importWorkspace(workspaceId, await c.req.json()));
+    requireVisible(c);
+    const body = await c.req.json();
+    const { requestContext, workspaceId } = requireImportScope(c, body);
+    return c.json(await requestContext.services.managed.importWorkspace(workspaceId, body));
   });
 }

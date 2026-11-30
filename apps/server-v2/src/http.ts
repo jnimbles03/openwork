@@ -27,6 +27,9 @@ export type ErrorDetail = {
 
 export type ErrorResponse = {
   ok: false;
+  // Mirrors error.code/error.message for clients that read the legacy top-level error shape.
+  code: ErrorCode;
+  message: string;
   error: {
     code: ErrorCode;
     message: string;
@@ -70,6 +73,8 @@ export function buildErrorResponse(input: {
 }): ErrorResponse {
   return {
     ok: false,
+    code: input.code,
+    message: input.message,
     error: {
       code: input.code,
       message: input.message,

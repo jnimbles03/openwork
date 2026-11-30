@@ -34,6 +34,7 @@ import {
   workspaceDeleteResponseSchema,
 } from "../schemas/files.js";
 import { workspaceDetailResponseSchema } from "../schemas/registry.js";
+import { opencodePatchRequiresHost } from "../services/opencode-load-policy.js";
 import { routePaths } from "./route-paths.js";
 
 function parseQuery<T>(schema: { parse(input: unknown): T }, url: string) {
@@ -219,6 +220,9 @@ export function registerFileRoutes(app: Hono<AppBindings>) {
     async (c) => {
       const { requestContext, workspaceId } = requireWorkspaceAccess(c);
       const body = await parseJsonBody(workspaceConfigPatchRequestSchema, c.req.raw);
+      if (opencodePatchRequiresHost(body.opencode)) {
+        requestContext.services.auth.requireHost(requestContext.actor);
+      }
       const snapshot = await requestContext.services.config.patchWorkspaceConfig(workspaceId, body);
       if (body.opencode) {
         requestContext.services.files.emitReloadEvent(workspaceId, "config", {
@@ -276,6 +280,7 @@ export function registerFileRoutes(app: Hono<AppBindings>) {
     }),
     async (c) => {
       const { requestContext, workspaceId } = requireWorkspaceAccess(c);
+      requestContext.services.auth.requireHost(requestContext.actor);
       const body = await parseJsonBody(rawOpencodeConfigWriteRequestSchema, c.req.raw);
       const result = body.scope === "global"
         ? requestContext.services.config.writeGlobalOpencodeConfig(body.content)
@@ -463,7 +468,9 @@ export function registerFileRoutes(app: Hono<AppBindings>) {
       const { actorKey, actorKind, requestContext, workspaceId } = requireWorkspaceAccess(c);
       const params = fileSessionIdParamsSchema.parse(c.req.param());
       const body = await parseJsonBody(fileBatchWriteRequestSchema, c.req.raw);
-      const result = await requestContext.services.files.writeWorkspaceFiles(workspaceId, params.fileSessionId, actorKey, actorKind, body.writes);
+      const result = await requestContext.services.files.writeWorkspaceFiles(workspaceId, params.fileSessionId, actorKey, actorKind, body.writes, {
+        hostScope: requestContext.services.auth.hasHostScope(requestContext.actor),
+      });
       return c.json(buildSuccessResponse(requestContext.requestId, result));
     },
   );
@@ -482,7 +489,9 @@ export function registerFileRoutes(app: Hono<AppBindings>) {
       const { actorKey, actorKind, requestContext, workspaceId } = requireWorkspaceAccess(c);
       const params = fileSessionIdParamsSchema.parse(c.req.param());
       const body = await parseJsonBody(fileOperationsRequestSchema, c.req.raw);
-      const result = await requestContext.services.files.workspaceFileOperations(workspaceId, params.fileSessionId, actorKey, actorKind, body.operations);
+      const result = await requestContext.services.files.workspaceFileOperations(workspaceId, params.fileSessionId, actorKey, actorKind, body.operations, {
+        hostScope: requestContext.services.auth.hasHostScope(requestContext.actor),
+      });
       return c.json(buildSuccessResponse(requestContext.requestId, result));
     },
   );
@@ -518,7 +527,9 @@ export function registerFileRoutes(app: Hono<AppBindings>) {
     async (c) => {
       const { requestContext, workspaceId } = requireWorkspaceAccess(c);
       const body = await parseJsonBody(simpleContentWriteRequestSchema, c.req.raw);
-      const result = await requestContext.services.files.writeSimpleContent(workspaceId, body);
+      const result = await requestContext.services.files.writeSimpleContent(workspaceId, body, {
+        hostScope: requestContext.services.auth.hasHostScope(requestContext.actor),
+      });
       return c.json(buildSuccessResponse(requestContext.requestId, result));
     },
   );
