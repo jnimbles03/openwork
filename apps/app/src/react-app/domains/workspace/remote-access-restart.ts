@@ -38,6 +38,13 @@ export function useRemoteAccessRestart(options: UseRemoteAccessRestartOptions) {
       try {
         const info = await openworkServerRestart({ remoteAccessEnabled: enabled });
         options.onHostInfo(info);
+        if (enabled && info.remoteAccessEnabled !== true) {
+          writeOpenworkServerSettings({ ...next, remoteAccessEnabled: false });
+          options.onSettingsChanged();
+          setError(t("app.error_remote_access_tls_required"));
+          setPhase("failed");
+          return;
+        }
         setPhase("idle");
       } catch (caught) {
         writeOpenworkServerSettings(previous);

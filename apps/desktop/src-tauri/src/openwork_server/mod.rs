@@ -21,7 +21,7 @@ pub mod manager;
 pub mod spawn;
 
 use manager::OpenworkServerManager;
-use spawn::{resolve_openwork_port, spawn_openwork_server};
+use spawn::{resolve_openwork_port, spawn_openwork_server, RemoteAccessTls};
 
 fn generate_token() -> String {
     Uuid::new_v4().to_string()
@@ -391,16 +391,30 @@ fn issue_owner_token(base_url: &str, host_token: &str) -> Result<String, String>
         .ok_or_else(|| "OpenWork server did not return an owner token".to_string())
 }
 
+fn resolve_remote_access_tls_paths() -> Option<(String, String)> {
+    let read = |key: &str| {
+        std::env::var(key)
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+    };
+    Some((
+        read("OPENWORK_REMOTE_TLS_CERT")?,
+        read("OPENWORK_REMOTE_TLS_KEY")?,
+    ))
+}
+
+// Remote clients send bearer tokens, so the shared listener is TLS-only.
 fn build_urls(port: u16) -> (Option<String>, Option<String>, Option<String>) {
     let hostname = gethostname().to_string_lossy().trim().to_string();
     let mdns_url = if hostname.is_empty() {
         None
     } else {
         let trimmed = hostname.trim_end_matches(".local");
-        Some(format!("http://{trimmed}.local:{port}"))
+        Some(format!("https://{trimmed}.local:{port}"))
     };
 
-    let lan_url = local_ip().ok().map(|ip| format!("http://{ip}:{port}"));
+    let lan_url = local_ip().ok().map(|ip| format!("https://{ip}:{port}"));
     let connect_url = lan_url.clone().or(mdns_url.clone());
 
     (connect_url, mdns_url, lan_url)
@@ -424,7 +438,12 @@ pub fn start_openwork_server(
         .map_err(|_| "openwork server mutex poisoned".to_string())?;
     OpenworkServerManager::stop_locked(&mut state);
 
-    let host = if remote_access_enabled {
+    let tls_paths = if remote_access_enabled {
+        resolve_remote_access_tls_paths()
+    } else {
+        None
+    };
+    let host = if tls_paths.is_some() {
         "0.0.0.0".to_string()
     } else {
         "127.0.0.1".to_string()
@@ -437,6 +456,23 @@ pub fn start_openwork_server(
     // Match Electron: choose a fresh server port for each boot. The renderer is
     // updated with the new URL after startup, which avoids stale sidecar ports.
     let port = resolve_openwork_port(&host, None, &reserved_ports)?;
+    let remote_tls = match tls_paths {
+        Some((cert_path, key_path)) => {
+            let mut loopback_reserved = reserved_ports.clone();
+            loopback_reserved.insert(port);
+            let loopback_port = resolve_openwork_port("127.0.0.1", None, &loopback_reserved)?;
+            Some(RemoteAccessTls {
+                cert_path,
+                key_path,
+                loopback_port,
+            })
+        }
+        None => None,
+    };
+    let local_port = remote_tls
+        .as_ref()
+        .map(|tls| tls.loopback_port)
+        .unwrap_or(port);
     let workspace_tokens = load_or_create_workspace_tokens(app, active_workspace)?;
     let client_token = workspace_tokens.client_token.clone();
     let host_token = workspace_tokens.host_token.clone();
@@ -445,6 +481,7 @@ pub fn start_openwork_server(
         app,
         &host,
         port,
+        remote_tls.as_ref(),
         workspace_paths,
         &client_token,
         &host_token,
@@ -462,15 +499,15 @@ pub fn start_openwork_server(
 
     state.child = Some(child);
     state.child_exited = false;
-    state.remote_access_enabled = remote_access_enabled;
+    state.remote_access_enabled = remote_tls.is_some();
     state.host = Some(host.clone());
-    state.port = Some(port);
-    state.base_url = Some(format!("http://127.0.0.1:{port}"));
+    state.port = Some(local_port);
+    state.base_url = Some(format!("http://127.0.0.1:{local_port}"));
     let base_url = state
         .base_url
         .clone()
-        .unwrap_or_else(|| format!("http://127.0.0.1:{port}"));
-    let (connect_url, mdns_url, lan_url) = if remote_access_enabled {
+        .unwrap_or_else(|| format!("http://127.0.0.1:{local_port}"));
+    let (connect_url, mdns_url, lan_url) = if remote_tls.is_some() {
         build_urls(port)
     } else {
         (None, None, None)
@@ -506,7 +543,14 @@ pub fn start_openwork_server(
     let _ = persist_workspace_owner_token(app, active_workspace, &owner_token);
     state.host_token = Some(host_token);
     state.last_stdout = None;
-    state.last_stderr = None;
+    state.last_stderr = if remote_access_enabled && remote_tls.is_none() {
+        Some(
+            "Remote access needs OPENWORK_REMOTE_TLS_CERT and OPENWORK_REMOTE_TLS_KEY; serving on loopback only."
+                .to_string(),
+        )
+    } else {
+        None
+    };
     let _ = persist_preferred_openwork_port(app, active_workspace, port);
 
     let state_handle = manager.inner.clone();

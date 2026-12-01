@@ -31,6 +31,7 @@ export default {
   "app.error_pick_local_folder": "Pick a local worker folder before restarting the local server.",
   "app.error_rate_limit": "Rate limit exceeded",
   "app.error_remote_access": "Failed to update remote access.",
+  "app.error_remote_access_tls_required": "Remote access needs a TLS certificate. Set OPENWORK_REMOTE_TLS_CERT and OPENWORK_REMOTE_TLS_KEY before launching OpenWork, or reach this worker through a TLS tunnel.",
   "app.error_request_failed": "Request failed",
   "app.error_reset_config": "Failed to reset app config defaults.",
   "app.error_restart_local_worker": "Failed to restart the local worker with the updated sharing setting.",
