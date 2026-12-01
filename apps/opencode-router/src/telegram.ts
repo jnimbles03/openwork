@@ -4,7 +4,7 @@ import type { Logger } from "pino";
 import type { Config, TelegramIdentity } from "./config.js";
 import { classifyDeliveryError, withDeliveryRetry } from "./delivery.js";
 import type { InboundMessagePart, MediaKind, MessageDeliveryResult, OutboundMessagePart } from "./media.js";
-import type { MediaStore } from "./media-store.js";
+import { assertMediaWithinLimit, resolveMediaMaxBytes, type MediaStore } from "./media-store.js";
 import { chunkText } from "./text.js";
 
 export type InboundMessage = {
@@ -178,6 +178,8 @@ export function createTelegramAdapter(
     }
 
     try {
+      const maxBytes = resolveMediaMaxBytes();
+      assertMediaWithinLimit(candidate.sizeBytes, maxBytes);
       const file = await withDeliveryRetry(
         "telegram.getFile",
         () => bot.api.getFile(candidate.fileId),
@@ -187,6 +189,8 @@ export function createTelegramAdapter(
       if (!filePath) {
         throw new Error(`Telegram file path missing for file_id ${candidate.fileId}`);
       }
+      const reportedSize = typeof (file as any)?.file_size === "number" ? Number((file as any).file_size) : undefined;
+      assertMediaWithinLimit(reportedSize, maxBytes);
 
       const url = `https://api.telegram.org/file/bot${token}/${filePath}`;
       const stored = await withDeliveryRetry(
@@ -198,6 +202,8 @@ export function createTelegramAdapter(
             peerId: chatId,
             kind: candidate.kind,
             url,
+            maxBytes,
+            ...(reportedSize !== undefined ? { declaredSizeBytes: reportedSize } : {}),
             ...(candidate.filename ? { filename: candidate.filename } : {}),
             ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
           }),

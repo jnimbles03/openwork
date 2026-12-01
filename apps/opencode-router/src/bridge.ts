@@ -13,7 +13,7 @@ import { classifyDeliveryError } from "./delivery.js";
 import { normalizeEvent } from "./events.js";
 import { startHealthServer, type HealthSnapshot } from "./health.js";
 import { type InboundMessagePart, type MessageDeliveryResult, type OutboundMessagePart, normalizeOutboundParts, summarizeInboundPartsForPrompt, summarizeInboundPartsForReporter, textFromInboundParts } from "./media.js";
-import { MediaStore } from "./media-store.js";
+import { MediaStore, resolveMediaMaxBytes } from "./media-store.js";
 import { buildPermissionRules, createClient } from "./opencode.js";
 import { isWithinWorkspaceRootPath, normalizeScopedDirectoryPath } from "./path-scope.js";
 import { chunkText, formatInputSummary, truncateText } from "./text.js";
@@ -593,11 +593,7 @@ export async function startBridge(config: Config, logger: Logger, reporter?: Bri
 
   await loadMessagingAgentConfig();
 
-  const outboundMediaMaxBytesRaw = Number.parseInt(process.env.OPENCODE_ROUTER_MAX_MEDIA_BYTES ?? "", 10);
-  const outboundMediaMaxBytes =
-    Number.isFinite(outboundMediaMaxBytesRaw) && outboundMediaMaxBytesRaw > 0
-      ? outboundMediaMaxBytesRaw
-      : 50 * 1024 * 1024;
+  const outboundMediaMaxBytes = resolveMediaMaxBytes();
 
   const resolveOutboundParts = async (
     baseDirectory: string,
