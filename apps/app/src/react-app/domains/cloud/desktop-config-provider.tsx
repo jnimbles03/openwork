@@ -38,7 +38,18 @@ export type DesktopConfigStore = {
    * from non-hook code paths.
    */
   checkRestriction: DesktopAppRestrictionChecker;
+  /**
+   * Re-reads the org config from Den before answering, so gates on
+   * irreversible actions (creating a workspace) don't trust a config that
+   * hasn't loaded yet or went stale. Falls back to the cached / current
+   * config when Den is unreachable.
+   */
+  resolveRestriction: DesktopAppRestrictionResolver;
 };
+
+export type DesktopAppRestrictionResolver = (
+  input: Parameters<DesktopAppRestrictionChecker>[0],
+) => Promise<boolean>;
 
 const DesktopConfigContext = createContext<DesktopConfigStore | undefined>(
   undefined,
@@ -195,13 +206,42 @@ export function DesktopConfigProvider({ children }: DesktopConfigProviderProps) 
     };
   }, [isSignedIn, refresh]);
 
+  const configRef = useRef(config);
+  configRef.current = config;
+
+  const resolveRestriction = useCallback<DesktopAppRestrictionResolver>(
+    async ({ restriction }) => {
+      const settings = readDenSettings();
+      const token = settings.authToken?.trim() ?? "";
+      const cacheKey = getDesktopConfigCacheKey();
+      // Keyed on the stored Den session rather than `isSignedIn`, which is
+      // still false while auth is "checking" at startup.
+      if (!token || !settings.activeOrgId?.trim()) {
+        return checkDesktopAppRestriction({ config: configRef.current, restriction });
+      }
+      let latest: DenDesktopConfig;
+      try {
+        latest = await createDenClient({
+          baseUrl: settings.baseUrl,
+          apiBaseUrl: settings.apiBaseUrl,
+          token,
+        }).getDesktopConfig();
+        writeCachedDesktopConfig(cacheKey, latest);
+      } catch {
+        latest = readCachedDesktopConfig(cacheKey) ?? configRef.current;
+      }
+      return checkDesktopAppRestriction({ config: latest, restriction });
+    },
+    [],
+  );
+
   const value = useMemo<DesktopConfigStore>(() => {
     // Bind the checker to the latest `config` so callers see the most
     // recent org restrictions without having to recompute every render.
     const checkRestriction: DesktopAppRestrictionChecker = ({ restriction }) =>
       checkDesktopAppRestriction({ config, restriction });
-    return { config, loading, refresh, checkRestriction };
-  }, [config, loading, refresh]);
+    return { config, loading, refresh, checkRestriction, resolveRestriction };
+  }, [config, loading, refresh, resolveRestriction]);
 
   return (
     <DesktopConfigContext.Provider value={value}>
@@ -234,6 +274,10 @@ export function useOrgRestrictions(): DenDesktopConfig {
  */
 export function useCheckDesktopRestriction(): DesktopAppRestrictionChecker {
   return useDesktopConfig().checkRestriction;
+}
+
+export function useResolveDesktopRestriction(): DesktopAppRestrictionResolver {
+  return useDesktopConfig().resolveRestriction;
 }
 
 /**

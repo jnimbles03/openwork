@@ -25,8 +25,6 @@ import {
   pickDirectory,
   resolveWorkspaceListSelectedId,
   workspaceBootstrap,
-  workspaceCreate,
-  workspaceCreateRemote,
   workspaceExportConfig,
   workspaceForget,
   workspaceSetRuntimeActive,
@@ -58,8 +56,17 @@ import { useLocal } from "../kernel/local-provider";
 import { usePlatform } from "../kernel/platform";
 import { SessionPage } from "../domains/session/chat/session-page";
 import { isDesktopProviderBlocked } from "../../app/cloud/desktop-app-restrictions";
-import { useCheckDesktopRestriction } from "../domains/cloud/desktop-config-provider";
+import {
+  useCheckDesktopRestriction,
+  useResolveDesktopRestriction,
+} from "../domains/cloud/desktop-config-provider";
 import { useRestrictionNotice } from "../domains/cloud/restriction-notice-provider";
+import {
+  createLocalWorkspaceWithinPolicy,
+  createRemoteWorkspaceWithinPolicy,
+  isWorkspaceCreateRestrictedError,
+  WORKSPACE_LIMIT_NOTICE,
+} from "../domains/workspace/workspace-create-policy";
 import { ReactSessionRuntime } from "../domains/session/sync/runtime-sync";
 import { buildOpenworkEnvSystemContext } from "../domains/session/sync/env-context";
 import {
@@ -332,6 +339,7 @@ export function SessionRoute() {
   const reloadCoordinator = useReloadCoordinator();
   const { showToast } = useStatusToasts();
   const checkDesktopRestriction = useCheckDesktopRestriction();
+  const resolveDesktopRestriction = useResolveDesktopRestriction();
   const restrictionNotice = useRestrictionNotice();
   const params = useParams<{ sessionId?: string }>();
   const selectedSessionId = params.sessionId?.trim() || null;
@@ -1341,11 +1349,7 @@ export function SessionRoute() {
       workspaces.length > 0 &&
       checkDesktopRestriction({ restriction: "blockMultipleWorkspaces" })
     ) {
-      restrictionNotice.show({
-        title: "Additional workspaces are restricted",
-        message:
-          "Your organization administrator has restricted access to adding additional workspaces.",
-      });
+      restrictionNotice.show(WORKSPACE_LIMIT_NOTICE);
       return;
     }
     setCreateWorkspaceRemoteError(null);
@@ -1590,10 +1594,10 @@ export function SessionRoute() {
     setCreateWorkspaceError(null);
     try {
       const workspaceName = folderNameFromPath(folder);
-      const list = await workspaceCreate({
-        folderPath: folder,
-        name: workspaceName,
-        preset,
+      const list = await createLocalWorkspaceWithinPolicy({
+        resolveRestriction: resolveDesktopRestriction,
+        knownWorkspaceCount: workspaces.length,
+        workspace: { folderPath: folder, name: workspaceName, preset },
       });
       const createdId = resolveWorkspaceListSelectedId(list) || list.workspaces[list.workspaces.length - 1]?.id || "";
       if (createdId) {
@@ -1618,11 +1622,16 @@ export function SessionRoute() {
         navigate("/settings/general");
       }
     } catch (error) {
+      if (isWorkspaceCreateRestrictedError(error)) {
+        setCreateWorkspaceOpen(false);
+        restrictionNotice.show(WORKSPACE_LIMIT_NOTICE);
+        return;
+      }
       setCreateWorkspaceError(describeWorkspaceCreateError(error));
     } finally {
       setCreateWorkspaceBusy(false);
     }
-  }, [client, local, navigate, refreshRouteState]);
+  }, [client, local, navigate, refreshRouteState, resolveDesktopRestriction, restrictionNotice, workspaces.length]);
 
   const handleCreateRemoteWorkspace = useCallback(async (input: {
     openworkHostUrl?: string | null;
@@ -1635,13 +1644,17 @@ export function SessionRoute() {
     setCreateWorkspaceRemoteBusy(true);
     setCreateWorkspaceRemoteError(null);
     try {
-      const list = await workspaceCreateRemote({
-        baseUrl: baseUrlValue,
-        openworkHostUrl: baseUrlValue,
-        openworkToken: input.openworkToken?.trim() || null,
-        displayName: input.displayName?.trim() || null,
-        directory: input.directory?.trim() || null,
-        remoteType: "openwork",
+      const list = await createRemoteWorkspaceWithinPolicy({
+        resolveRestriction: resolveDesktopRestriction,
+        knownWorkspaceCount: workspaces.length,
+        workspace: {
+          baseUrl: baseUrlValue,
+          openworkHostUrl: baseUrlValue,
+          openworkToken: input.openworkToken?.trim() || null,
+          displayName: input.displayName?.trim() || null,
+          directory: input.directory?.trim() || null,
+          remoteType: "openwork",
+        },
       });
       const createdId = resolveWorkspaceListSelectedId(list) || list.workspaces[list.workspaces.length - 1]?.id || "";
       if (createdId) {
@@ -1654,12 +1667,17 @@ export function SessionRoute() {
       await refreshRouteState();
       return true;
     } catch (error) {
+      if (isWorkspaceCreateRestrictedError(error)) {
+        setCreateWorkspaceOpen(false);
+        restrictionNotice.show(WORKSPACE_LIMIT_NOTICE);
+        return false;
+      }
       setCreateWorkspaceRemoteError(error instanceof Error ? error.message : t("app.unknown_error"));
       return false;
     } finally {
       setCreateWorkspaceRemoteBusy(false);
     }
-  }, [local, refreshRouteState]);
+  }, [local, refreshRouteState, resolveDesktopRestriction, restrictionNotice, workspaces.length]);
 
   return (
     <>
