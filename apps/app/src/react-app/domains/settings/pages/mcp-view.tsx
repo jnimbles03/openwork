@@ -205,7 +205,9 @@ export function McpView(props: McpViewProps) {
               ? readConfig("project")
               : readOpencodeConfig("project", root)
             : Promise.resolve(null),
-          readConfig ? readConfig("global") : readOpencodeConfig("global", root),
+          readConfig
+            ? readConfig("global").catch(() => null)
+            : readOpencodeConfig("global", root),
         ]);
         if (nextId !== configRequestId.current) return;
         setProjectConfig(project);

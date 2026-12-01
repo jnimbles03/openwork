@@ -37,9 +37,11 @@ function isMcpDisabledByTools(config: Record<string, unknown>, name: string): bo
   return patterns.some((pattern) => candidates.some((candidate) => minimatch(candidate, pattern)));
 }
 
-export async function listMcp(workspaceRoot: string): Promise<McpItem[]> {
+export async function listMcp(workspaceRoot: string, includeGlobal = false): Promise<McpItem[]> {
   const { data: config } = await readJsoncFile(opencodeConfigPath(workspaceRoot), {} as Record<string, unknown>);
-  const { data: globalConfig } = await readJsoncFile(globalOpenCodeConfigPath(), {} as Record<string, unknown>);
+  const { data: globalConfig } = includeGlobal
+    ? await readJsoncFile(globalOpenCodeConfigPath(), {} as Record<string, unknown>)
+    : { data: {} as Record<string, unknown> };
 
   const projectMcpMap = getMcpConfig(config);
   const globalMcpMap = getMcpConfig(globalConfig);

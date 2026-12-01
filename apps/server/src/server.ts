@@ -7,7 +7,7 @@ import { ApprovalService } from "./approvals.js";
 import { addPlugin, listPlugins, normalizePluginSpec, removePlugin } from "./plugins.js";
 import { sanitizePortableOpencodeConfig } from "./portable-opencode.js";
 import { addMcp, listMcp, removeMcp, setMcpEnabled } from "./mcp.js";
-import { deleteSkill, listSkills, upsertSkill } from "./skills.js";
+import { deleteSkill, listSkills, upsertSkill, type SkillListAccess } from "./skills.js";
 import { installHubSkill, listHubSkills } from "./skill-hub.js";
 import { deleteCommand, listCommands, repairCommands, upsertCommand } from "./commands.js";
 import { ApiError, formatError } from "./errors.js";
@@ -561,9 +561,14 @@ async function requireClient(request: Request, config: ServerConfig, tokens: Tok
   return { type: "remote", clientId, tokenHash: hashToken(token), scope };
 }
 
-function requireHostToken(request: Request, config: ServerConfig): Actor {
+function hasHostToken(request: Request, config: ServerConfig): boolean {
   const hostToken = request.headers.get("x-openwork-host-token");
-  if (hostToken && hostToken === config.hostToken) {
+  return Boolean(hostToken && config.hostToken && hostToken === config.hostToken);
+}
+
+function requireHostToken(request: Request, config: ServerConfig): Actor {
+  if (hasHostToken(request, config)) {
+    const hostToken = request.headers.get("x-openwork-host-token") ?? "";
     return { type: "host", tokenHash: hashToken(hostToken), scope: "owner" };
   }
   throw new ApiError(401, "unauthorized", "Invalid host token");
@@ -1508,6 +1513,9 @@ function createRoutes(
   addRoute(routes, "GET", "/workspace/:id/opencode-config", "client", async (ctx) => {
     const workspace = await resolveWorkspace(config, ctx.params.id);
     const scope = normalizeOpencodeScope(ctx.url.searchParams.get("scope"));
+    if (scope === "global") {
+      requireHostToken(ctx.request, config);
+    }
     const configPath = resolveOpencodeConfigFilePath(scope, workspace.path);
     const result = await readRawOpencodeConfig(configPath);
     return jsonResponse({ path: configPath, exists: result.exists, content: result.content });
@@ -1522,6 +1530,9 @@ function createRoutes(
     const content = typeof body.content === "string" ? body.content : null;
     if (content === null) {
       throw new ApiError(400, "invalid_payload", "content must be a string");
+    }
+    if (scope === "global") {
+      requireHostToken(ctx.request, config);
     }
 
     const configPath = resolveOpencodeConfigFilePath(scope, workspace.path);
@@ -2305,7 +2316,7 @@ function createRoutes(
 
   addRoute(routes, "GET", "/workspace/:id/plugins", "client", async (ctx) => {
     const workspace = await resolveWorkspace(config, ctx.params.id);
-    const includeGlobal = ctx.url.searchParams.get("includeGlobal") === "true";
+    const includeGlobal = ctx.url.searchParams.get("includeGlobal") === "true" && hasHostToken(ctx.request, config);
     const result = await listPlugins(workspace.path, includeGlobal);
     return jsonResponse(result);
   });
@@ -2391,8 +2402,7 @@ function createRoutes(
 
   addRoute(routes, "GET", "/workspace/:id/skills", "client", async (ctx) => {
     const workspace = await resolveWorkspace(config, ctx.params.id);
-    const includeGlobal = ctx.url.searchParams.get("includeGlobal") === "true";
-    const items = await listSkills(workspace.path, includeGlobal);
+    const items = await listSkills(workspace.path, skillListAccess(ctx));
     return jsonResponse({ items });
   });
 
@@ -2444,12 +2454,11 @@ function createRoutes(
 
   addRoute(routes, "GET", "/workspace/:id/skills/:name", "client", async (ctx) => {
     const workspace = await resolveWorkspace(config, ctx.params.id);
-    const includeGlobal = ctx.url.searchParams.get("includeGlobal") === "true";
     const name = String(ctx.params.name ?? "").trim();
     if (!name) {
       throw new ApiError(400, "invalid_skill_name", "Skill name is required");
     }
-    const items = await listSkills(workspace.path, includeGlobal);
+    const items = await listSkills(workspace.path, skillListAccess(ctx));
     const item = items.find((skill) => skill.name === name);
     if (!item) {
       throw new ApiError(404, "skill_not_found", `Skill not found: ${name}`);
@@ -2526,7 +2535,7 @@ function createRoutes(
 
   addRoute(routes, "GET", "/workspace/:id/mcp", "client", async (ctx) => {
     const workspace = await resolveWorkspace(config, ctx.params.id);
-    const items = await listMcp(workspace.path);
+    const items = await listMcp(workspace.path, hasHostToken(ctx.request, config));
     return jsonResponse({ items });
   });
 
@@ -2561,7 +2570,7 @@ function createRoutes(
       name,
       action: result.action,
     });
-    const items = await listMcp(workspace.path);
+    const items = await listMcp(workspace.path, hasHostToken(ctx.request, config));
     return jsonResponse({ items });
   });
 
@@ -2593,7 +2602,7 @@ function createRoutes(
         action: "removed",
       });
     }
-    const items = await listMcp(workspace.path);
+    const items = await listMcp(workspace.path, hasHostToken(ctx.request, config));
     return jsonResponse({ items });
   });
 
@@ -2636,7 +2645,7 @@ function createRoutes(
       name,
       action: "updated",
     });
-    const items = await listMcp(workspace.path);
+    const items = await listMcp(workspace.path, hasHostToken(ctx.request, config));
     return jsonResponse({ items });
   });
 
@@ -2696,7 +2705,7 @@ function createRoutes(
   addRoute(routes, "GET", "/workspace/:id/commands", "client", async (ctx) => {
     const scope = ctx.url.searchParams.get("scope") === "global" ? "global" : "workspace";
     if (scope === "global") {
-      await requireHost(ctx.request, config, tokens);
+      requireHostToken(ctx.request, config);
     }
     const workspace = await resolveWorkspace(config, ctx.params.id);
     const items = await listCommands(workspace.path, scope);
@@ -3033,6 +3042,13 @@ function scopeRank(scope: TokenScope): number {
   return 3;
 }
 
+function skillListAccess(ctx: RequestContext): SkillListAccess {
+  return {
+    includeGlobal: ctx.url.searchParams.get("includeGlobal") === "true",
+    hostAccess: hasHostToken(ctx.request, ctx.config),
+  };
+}
+
 function requireClientScope(ctx: RequestContext, required: TokenScope): void {
   const scope = ctx.actor?.scope;
   if (!scope) {
@@ -3306,7 +3322,7 @@ async function exportWorkspace(
   const rawOpencode = await readOpencodeConfig(workspace.path);
   let opencode = sanitizePortableOpencodeConfig(rawOpencode);
   const openwork = sanitizeOpenworkTemplateConfig(await readOpenworkConfig(workspace.path));
-  const skills = await listSkills(workspace.path, false);
+  const skills = await listSkills(workspace.path);
   const commands = await listCommands(workspace.path, "workspace");
   let files = await listPortableFiles(workspace.path);
   const warnings = collectWorkspaceExportWarnings({ opencode: rawOpencode, files });
