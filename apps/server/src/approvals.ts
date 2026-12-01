@@ -31,6 +31,11 @@ export class ApprovalService {
     if (this.config.mode === "auto") {
       return { id: "auto", allowed: true };
     }
+    // Owners can already answer any pending request through /approvals, so
+    // queueing their own writes only stalls the host UI.
+    if (input.actor.scope === "owner") {
+      return { id: "owner", allowed: true };
+    }
     const id = shortId();
     const request: ApprovalRequest = {
       ...input,
