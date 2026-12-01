@@ -145,9 +145,16 @@ mod tests {
     }
 }
 
+pub struct RemoteAccessTls {
+    pub cert_path: String,
+    pub key_path: String,
+    pub loopback_port: u16,
+}
+
 pub fn build_openwork_args(
     host: &str,
     port: u16,
+    remote_tls: Option<&RemoteAccessTls>,
     workspace_paths: &[String],
     opencode_base_url: Option<&str>,
     opencode_directory: Option<&str>,
@@ -157,6 +164,20 @@ pub fn build_openwork_args(
         host.to_string(),
         "--port".to_string(),
         port.to_string(),
+    ];
+
+    if let Some(tls) = remote_tls {
+        args.extend([
+            "--tls-cert".to_string(),
+            tls.cert_path.clone(),
+            "--tls-key".to_string(),
+            tls.key_path.clone(),
+            "--loopback-port".to_string(),
+            tls.loopback_port.to_string(),
+        ]);
+    }
+
+    args.extend([
         // Always allow all origins since the OpenWork server is designed to accept
         // remote connections from client devices (phones, laptops) which may use
         // different origins (localhost dev servers, tauri apps, web browsers).
@@ -166,7 +187,7 @@ pub fn build_openwork_args(
         // The user is already authenticated as host and in control of the UI.
         "--approval".to_string(),
         "auto".to_string(),
-    ];
+    ]);
 
     for workspace_path in workspace_paths {
         if !workspace_path.trim().is_empty() {
@@ -196,6 +217,7 @@ pub fn spawn_openwork_server(
     app: &AppHandle,
     host: &str,
     port: u16,
+    remote_tls: Option<&RemoteAccessTls>,
     workspace_paths: &[String],
     token: &str,
     host_token: &str,
@@ -214,6 +236,7 @@ pub fn spawn_openwork_server(
     let args = build_openwork_args(
         host,
         port,
+        remote_tls,
         workspace_paths,
         opencode_base_url,
         opencode_directory,

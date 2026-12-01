@@ -1,4 +1,4 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { readFile, writeFile, rm, readdir, rename, stat, appendFile, mkdir } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
@@ -347,8 +347,34 @@ export function startServer(config: ServerConfig) {
 
   (serverOptions as { idleTimeout?: number }).idleTimeout = 120;
 
-  const server = Bun.serve(serverOptions);
+  const server = Bun.serve(
+    config.tls
+      ? {
+          ...serverOptions,
+          tls: {
+            cert: readFileSync(config.tls.certPath, "utf8"),
+            key: readFileSync(config.tls.keyPath, "utf8"),
+          },
+        }
+      : serverOptions,
+  );
 
+  if (config.loopbackPort === undefined) {
+    return server;
+  }
+
+  let loopback: ReturnType<typeof Bun.serve>;
+  try {
+    loopback = Bun.serve({ ...serverOptions, hostname: "127.0.0.1", port: config.loopbackPort });
+  } catch (error) {
+    server.stop(true);
+    throw error;
+  }
+  const stopPrimary = server.stop.bind(server);
+  server.stop = (closeActiveConnections?: boolean) => {
+    loopback.stop(closeActiveConnections);
+    return stopPrimary(closeActiveConnections);
+  };
   return server;
 }
 

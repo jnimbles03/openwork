@@ -166,11 +166,18 @@ function selectLanAddress() {
   return null;
 }
 
+function resolveRemoteAccessTls() {
+  const certPath = process.env.OPENWORK_REMOTE_TLS_CERT?.trim();
+  const keyPath = process.env.OPENWORK_REMOTE_TLS_KEY?.trim();
+  return certPath && keyPath ? { certPath, keyPath } : null;
+}
+
+// Remote clients send bearer tokens, so the shared listener is TLS-only.
 function buildConnectUrls(port) {
   const hostname = os.hostname().trim();
-  const mdnsUrl = hostname ? `http://${hostname.replace(/\.local$/i, "")}.local:${port}` : null;
+  const mdnsUrl = hostname ? `https://${hostname.replace(/\.local$/i, "")}.local:${port}` : null;
   const lan = selectLanAddress();
-  const lanUrl = lan ? `http://${lan}:${port}` : null;
+  const lanUrl = lan ? `https://${lan}:${port}` : null;
   return {
     connectUrl: lanUrl ?? mdnsUrl,
     mdnsUrl,
@@ -232,6 +239,14 @@ async function findFreePort(host = "127.0.0.1") {
       server.close(() => resolve(port));
     });
   });
+}
+
+async function findFreePortExcept(host, excludedPort) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const port = await findFreePort(host);
+    if (port !== excludedPort) return port;
+  }
+  throw new Error("Failed to allocate a free port.");
 }
 
 async function waitForHttpOk(url, timeoutMs) {
@@ -870,14 +885,19 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
     return token || null;
   }
 
-  async function startOpenworkServer(options) {
+  async function startOpenworkServer(requested) {
     await stopChild(openworkServerState);
 
+    const options = {
+      ...requested,
+      remoteTls: requested.remoteAccessEnabled ? resolveRemoteAccessTls() : null,
+    };
     const workspacePaths = options.workspacePaths.filter((value) => value.trim().length > 0);
     const activeWorkspace = workspacePaths[0] ?? "";
-    const host = options.remoteAccessEnabled ? "0.0.0.0" : "127.0.0.1";
+    const host = options.remoteAccessEnabled && options.remoteTls ? "0.0.0.0" : "127.0.0.1";
     const port = await resolveOpenworkPort(host, activeWorkspace);
-    const baseUrl = `http://127.0.0.1:${port}`;
+    const loopbackPort = options.remoteTls ? await findFreePortExcept("127.0.0.1", port) : port;
+    const baseUrl = `http://127.0.0.1:${loopbackPort}`;
     const tokens = await loadOrCreateWorkspaceTokens(activeWorkspace);
     const program = resolveBinary("openwork-server");
     if (!program) {
@@ -889,6 +909,16 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
       host,
       "--port",
       String(port),
+      ...(options.remoteTls
+        ? [
+            "--tls-cert",
+            options.remoteTls.certPath,
+            "--tls-key",
+            options.remoteTls.keyPath,
+            "--loopback-port",
+            String(loopbackPort),
+          ]
+        : []),
       "--cors",
       "*",
       "--approval",
@@ -920,15 +950,22 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
       cwd: activeWorkspace || desktopRoot,
       env,
     });
+    if (options.remoteAccessEnabled && !options.remoteTls) {
+      appendOutput(
+        openworkServerState,
+        "lastStderr",
+        "Remote access needs OPENWORK_REMOTE_TLS_CERT and OPENWORK_REMOTE_TLS_KEY; serving on loopback only.\n",
+      );
+    }
 
-    openworkServerState.remoteAccessEnabled = options.remoteAccessEnabled;
+    openworkServerState.remoteAccessEnabled = Boolean(options.remoteTls);
     openworkServerState.host = host;
-    openworkServerState.port = port;
+    openworkServerState.port = loopbackPort;
     openworkServerState.baseUrl = baseUrl;
     openworkServerState.clientToken = tokens.clientToken;
     openworkServerState.hostToken = tokens.hostToken;
 
-    const connectUrls = options.remoteAccessEnabled ? buildConnectUrls(port) : { connectUrl: null, mdnsUrl: null, lanUrl: null };
+    const connectUrls = options.remoteTls ? buildConnectUrls(port) : { connectUrl: null, mdnsUrl: null, lanUrl: null };
     openworkServerState.connectUrl = connectUrls.connectUrl;
     openworkServerState.mdnsUrl = connectUrls.mdnsUrl;
     openworkServerState.lanUrl = connectUrls.lanUrl;

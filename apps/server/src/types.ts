@@ -71,9 +71,16 @@ export interface ApprovalConfig {
   timeoutMs: number;
 }
 
+export interface ServerTlsConfig {
+  certPath: string;
+  keyPath: string;
+}
+
 export interface ServerConfig {
   host: string;
   port: number;
+  tls?: ServerTlsConfig;
+  loopbackPort?: number;
   token: string;
   hostToken: string;
   configPath?: string;

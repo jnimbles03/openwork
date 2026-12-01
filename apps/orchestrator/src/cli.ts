@@ -1190,26 +1190,51 @@ function resolveLanIp(): string | null {
   return null;
 }
 
+// Pairing URLs carry bearer tokens, so only loopback may be advertised over
+// plain HTTP; anything reachable from the network requires the TLS listener.
 function resolveConnectUrl(
   port: number,
   overrideHost?: string,
+  tls = false,
 ): { connectUrl?: string; lanUrl?: string; mdnsUrl?: string } {
   if (overrideHost) {
     const trimmed = overrideHost.trim();
     if (trimmed) {
-      const url = `http://${trimmed}:${port}`;
+      if (!tls && !isLoopbackHost(trimmed)) return {};
+      const url = `${tls ? "https" : "http"}://${trimmed}:${port}`;
       return { connectUrl: url, lanUrl: url };
     }
   }
+  if (!tls) return {};
 
   const host = hostname().trim();
   const mdnsUrl = host
-    ? `http://${host.replace(/\.local$/, "")}.local:${port}`
+    ? `https://${host.replace(/\.local$/, "")}.local:${port}`
     : undefined;
   const lanIp = resolveLanIp();
-  const lanUrl = lanIp ? `http://${lanIp}:${port}` : undefined;
+  const lanUrl = lanIp ? `https://${lanIp}:${port}` : undefined;
   const connectUrl = lanUrl ?? mdnsUrl;
   return { connectUrl, lanUrl, mdnsUrl };
+}
+
+function resolveOpenworkRemoteTls(
+  args: ParsedArgs,
+): { certPath: string; keyPath: string } | null {
+  const certPath = (
+    readFlag(args.flags, "openwork-tls-cert") ??
+    process.env.OPENWORK_REMOTE_TLS_CERT
+  )?.trim();
+  const keyPath = (
+    readFlag(args.flags, "openwork-tls-key") ??
+    process.env.OPENWORK_REMOTE_TLS_KEY
+  )?.trim();
+  if (!certPath && !keyPath) return null;
+  if (!certPath || !keyPath) {
+    throw new Error(
+      "--openwork-tls-cert and --openwork-tls-key must be provided together.",
+    );
+  }
+  return { certPath: resolve(certPath), keyPath: resolve(keyPath) };
 }
 
 function encodeBasicAuth(username: string, password: string): string {
@@ -3687,6 +3712,8 @@ function printHelp(): void {
     "  --openwork-host <host>    Bind host for openwork-server (default: 127.0.0.1)",
     "  --openwork-port <port>    Port for openwork-server (default: 8787)",
     "  --remote-access           Expose OpenWork on 0.0.0.0 for remote sharing",
+    "  --openwork-tls-cert <p>   PEM certificate for the remote-access listener (HTTPS)",
+    "  --openwork-tls-key <p>    PEM private key for --openwork-tls-cert",
     "  --openwork-token <token>  Client token for openwork-server",
     "  --openwork-host-token <t> Host token for approvals",
     "  --workspace-id <id>       Workspace id for file session commands",
@@ -3707,7 +3734,7 @@ function printHelp(): void {
     "  --approval-timeout <ms>   Approval timeout in ms",
     "  --read-only               Start OpenWork server in read-only mode",
     "  --cors <origins>          Comma-separated CORS origins or *",
-    "  --connect-host <host>     Override LAN host used for pairing URLs",
+    "  --connect-host <host>     Override host used for pairing URLs (non-loopback requires TLS)",
     "  --openwork-server-bin <p> Path to openwork-server binary (requires --allow-external)",
     "  --opencode-router-bin <path>     Path to opencodeRouter binary (requires --allow-external)",
     "  --opencode-router-health-port <p> Health server port for opencodeRouter (default: random)",
@@ -3869,6 +3896,8 @@ async function startOpenworkServer(options: {
   opencodeRouterDataDir?: string;
   controlBaseUrl?: string;
   controlToken?: string;
+  tls?: { certPath: string; keyPath: string } | null;
+  loopbackPort?: number;
   logger: Logger;
   runId: string;
   logFormat: LogFormat;
@@ -3878,6 +3907,13 @@ async function startOpenworkServer(options: {
     options.host,
     "--port",
     String(options.port),
+    ...(options.tls
+      ? ["--tls-cert", options.tls.certPath, "--tls-key", options.tls.keyPath]
+      : []),
+    ...(options.loopbackPort !== undefined &&
+    options.loopbackPort !== options.port
+      ? ["--loopback-port", String(options.loopbackPort)]
+      : []),
     "--workspace",
     options.workspace,
     "--approval",
@@ -7016,10 +7052,29 @@ async function runStart(args: ParsedArgs) {
 
   const remoteAccessEnabled = resolveOpenworkRemoteAccess(args);
   const openworkHost = remoteAccessEnabled ? "0.0.0.0" : "127.0.0.1";
+  const openworkRemoteTls = remoteAccessEnabled
+    ? resolveOpenworkRemoteTls(args)
+    : null;
+  if (openworkRemoteTls && sandboxMode !== "none") {
+    throw new Error(
+      "--openwork-tls-cert/--openwork-tls-key are not supported with --sandbox.",
+    );
+  }
+  if (remoteAccessEnabled && !openworkRemoteTls && sandboxMode === "none") {
+    logger.warn(
+      "Remote access without --openwork-tls-cert/--openwork-tls-key serves plain HTTP on all interfaces; only use it behind a TLS-terminating proxy. LAN pairing URLs are not advertised.",
+      undefined,
+      "openwork-orchestrator",
+    );
+  }
   const openworkPort = await resolvePort(
     readNumber(args.flags, "openwork-port", undefined, "OPENWORK_PORT"),
     "127.0.0.1",
   );
+  let openworkLoopbackPort = openworkPort;
+  while (openworkRemoteTls && openworkLoopbackPort === openworkPort) {
+    openworkLoopbackPort = await findFreePort("127.0.0.1");
+  }
   // Always choose a free opencodeRouter health port by default (avoid conflicts with
   // other local processes using 3005).
   const opencodeRouterHealthPort = await resolvePort(
@@ -7208,9 +7263,9 @@ async function runStart(args: ParsedArgs) {
     );
   }
 
-  const openworkBaseUrl = `http://127.0.0.1:${openworkPort}`;
+  const openworkBaseUrl = `http://127.0.0.1:${openworkLoopbackPort}`;
   const openworkConnect = remoteAccessEnabled
-    ? resolveConnectUrl(openworkPort, connectHost)
+    ? resolveConnectUrl(openworkPort, connectHost, Boolean(openworkRemoteTls))
     : {};
   const openworkConnectUrl = openworkConnect.connectUrl ?? openworkBaseUrl;
 
@@ -7389,6 +7444,8 @@ async function runStart(args: ParsedArgs) {
       bin: openworkServerBinary.bin,
       host: openworkHost,
       port: openworkPort,
+      tls: openworkRemoteTls,
+      loopbackPort: openworkLoopbackPort,
       workspace: resolvedWorkspace,
       token: openworkToken,
       hostToken: openworkHostToken,
@@ -8309,6 +8366,8 @@ async function runStart(args: ParsedArgs) {
         bin: openworkServerBinary.bin,
         host: openworkHost,
         port: openworkPort,
+        tls: openworkRemoteTls,
+        loopbackPort: openworkLoopbackPort,
         workspace: resolvedWorkspace,
         token: openworkToken,
         hostToken: openworkHostToken,

@@ -212,6 +212,8 @@ OpenWork therefore has two runtime connection modes:
 - OpenWork runs on a desktop/laptop and can host OpenWork server surfaces locally.
 - The OpenCode server runs on loopback (default `127.0.0.1:4096`).
 - The OpenWork server also defaults to loopback-only access. Remote sharing is an explicit opt-in that rebinds the OpenWork server to `0.0.0.0` while keeping OpenCode on loopback.
+- Remote sharing from the desktop is TLS-only because remote clients send bearer tokens. The desktop shell only binds `0.0.0.0` when `OPENWORK_REMOTE_TLS_CERT` and `OPENWORK_REMOTE_TLS_KEY` point at a PEM certificate and key that remote clients can verify. The shared listener then serves HTTPS (`--tls-cert`/`--tls-key`), the shell keeps talking to a separate `127.0.0.1`-only plain HTTP listener (`--loopback-port`), and only `https://` LAN/mDNS URLs are advertised. Without a certificate the server stays on loopback, and reaching it from another device needs a TLS tunnel.
+- `openwork serve --remote-access` takes the same certificate through `--openwork-tls-cert`/`--openwork-tls-key`. Without one it still binds `0.0.0.0` over plain HTTP for container and hosted deployments that terminate TLS upstream, and it advertises no LAN or mDNS pairing URL.
 - OpenWork UI connects via the official SDK and listens to events.
 - OpenWork server is the local API/control layer for this mode and owns the managed OpenCode child lifecycle.
 

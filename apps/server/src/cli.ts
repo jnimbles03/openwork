@@ -50,8 +50,11 @@ if (!config.opencodeBaseUrl && process.env.OPENWORK_MANAGE_OPENCODE === "1") {
 
 const server = startServer(config);
 
-const url = `http://${config.host}:${server.port}`;
+const url = `${config.tls ? "https" : "http"}://${config.host}:${server.port}`;
 logger.log("info", `OpenWork server listening on ${url}`);
+if (config.loopbackPort !== undefined) {
+  logger.log("info", `OpenWork server loopback listener on http://127.0.0.1:${config.loopbackPort}`);
+}
 
 if (config.tokenSource === "generated") {
   logger.log("info", `Client token: ${config.token}`);
