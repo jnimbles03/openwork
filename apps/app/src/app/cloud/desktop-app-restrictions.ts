@@ -31,6 +31,34 @@ export function isDesktopProviderBlocked(input: {
   return false;
 }
 
+/**
+ * Whether models from `providerId` may be offered to the user. Under
+ * `disallowNonCloudModels` only providers in `cloudProviderIds` (the org's
+ * cloud LLM providers) are allowed; an unknown cloud list allows nothing.
+ */
+export function isDesktopProviderAllowed(input: {
+  providerId: string;
+  checkRestriction: DesktopAppRestrictionChecker;
+  cloudProviderIds: ReadonlySet<string>;
+}) {
+  if (isDesktopProviderBlocked(input)) return false;
+  if (!input.checkRestriction({ restriction: "disallowNonCloudModels" })) return true;
+  return input.cloudProviderIds.has(input.providerId.trim());
+}
+
+/**
+ * Whether the user may attach their own credential (API key or OAuth) to
+ * `providerId`. Under `disallowNonCloudModels` no personal credential is
+ * allowed for any provider; org providers connect through the cloud method.
+ */
+export function isDesktopPersonalProviderCredentialBlocked(input: {
+  providerId: string;
+  checkRestriction: DesktopAppRestrictionChecker;
+}) {
+  if (input.checkRestriction({ restriction: "disallowNonCloudModels" })) return true;
+  return isDesktopProviderBlocked(input);
+}
+
 export function isDesktopModelBlocked(input: {
   model: ModelRef;
   checkRestriction: DesktopAppRestrictionChecker;

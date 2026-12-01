@@ -42,6 +42,12 @@ import {
   withWorkspaceCloudImports,
   type CloudImportedProvider,
 } from "../../../../app/cloud/import-state";
+import {
+  isDesktopPersonalProviderCredentialBlocked,
+  isDesktopProviderAllowed,
+  isDesktopProviderBlocked,
+  type DesktopAppRestrictionChecker,
+} from "../../../../app/cloud/desktop-app-restrictions";
 
 type ProviderReturnFocusTarget = "none" | "composer";
 type CloudProviderSyncReason = "sign_in" | "app_launch" | "interval" | "settings_cloud_opened";
@@ -77,6 +83,7 @@ export type ProviderAuthStoreSnapshot = {
   providerAuthProviders: ProviderAuthProvider[];
   cloudOrgProviders: DenOrgLlmProvider[];
   importedCloudProviders: Record<string, CloudImportedProvider>;
+  cloudProviderIds: string[];
 };
 
 type CreateProviderAuthStoreOptions = {
@@ -94,6 +101,7 @@ type CreateProviderAuthStoreOptions = {
   setProviderConnectedIds: (value: string[]) => void;
   setDisabledProviders: (value: string[]) => void;
   markOpencodeConfigReloadRequired: () => void;
+  checkRestriction: DesktopAppRestrictionChecker;
   focusPromptSoon?: () => void;
 };
 
@@ -162,6 +170,57 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
   const getProviderAuthWorkerType = (): "local" | "remote" =>
     options.selectedWorkspaceDisplay().workspaceType === "remote" ? "remote" : "local";
 
+  const getCloudProviderIds = () => {
+    const ids = new Set<string>();
+    for (const provider of state.cloudOrgProviders) {
+      for (const id of [provider.id, provider.providerId]) {
+        const trimmed = id?.trim();
+        if (trimmed) ids.add(trimmed);
+      }
+    }
+    for (const imported of Object.values(state.importedCloudProviders)) {
+      for (const id of [imported.cloudProviderId, imported.providerId]) {
+        const trimmed = id?.trim();
+        if (trimmed) ids.add(trimmed);
+      }
+    }
+    return ids;
+  };
+
+  const restrictProviderAuthMethods = (
+    methods: Record<string, ProviderAuthMethod[]>,
+  ): Record<string, ProviderAuthMethod[]> => {
+    const checkRestriction = options.checkRestriction;
+    const restricted: Record<string, ProviderAuthMethod[]> = {};
+    for (const [id, providerMethods] of Object.entries(methods)) {
+      if (isDesktopProviderBlocked({ providerId: id, checkRestriction })) continue;
+      const personalBlocked = isDesktopPersonalProviderCredentialBlocked({
+        providerId: id,
+        checkRestriction,
+      });
+      const allowed = personalBlocked
+        ? (providerMethods ?? []).filter((method) => method.type === "cloud")
+        : providerMethods ?? [];
+      if (allowed.length > 0) restricted[id] = allowed;
+    }
+    return restricted;
+  };
+
+  const assertPersonalCredentialAllowed = (providerId: string) => {
+    if (
+      !isDesktopPersonalProviderCredentialBlocked({
+        providerId,
+        checkRestriction: options.checkRestriction,
+      })
+    ) {
+      return;
+    }
+    const message =
+      "Your organization does not allow connecting this provider with a personal API key or sign-in.";
+    setStateField("providerAuthError", message);
+    throw new Error(message);
+  };
+
   const getProviderAuthProviders = (): ProviderAuthProvider[] => {
     const merged = new Map<string, ProviderAuthProvider>();
 
@@ -185,7 +244,16 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       });
     }
 
-    return [...merged.values()].sort(compareProviders);
+    const cloudProviderIds = getCloudProviderIds();
+    return [...merged.values()]
+      .filter((provider) =>
+        isDesktopProviderAllowed({
+          providerId: provider.id,
+          checkRestriction: options.checkRestriction,
+          cloudProviderIds,
+        }),
+      )
+      .sort(compareProviders);
   };
 
   const refreshSnapshot = () => {
@@ -193,12 +261,13 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       providerAuthModalOpen: state.providerAuthModalOpen,
       providerAuthBusy: state.providerAuthBusy,
       providerAuthError: state.providerAuthError,
-      providerAuthMethods: state.providerAuthMethods,
+      providerAuthMethods: restrictProviderAuthMethods(state.providerAuthMethods),
       providerAuthPreferredProviderId: state.providerAuthPreferredProviderId,
       providerAuthWorkerType: getProviderAuthWorkerType(),
       providerAuthProviders: getProviderAuthProviders(),
       cloudOrgProviders: state.cloudOrgProviders,
       importedCloudProviders: state.importedCloudProviders,
+      cloudProviderIds: [...getCloudProviderIds()],
     };
   };
 
@@ -918,18 +987,21 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       throw new Error(t("providers.not_connected"));
     }
     try {
-      const cachedMethods = state.providerAuthMethods;
-      const authMethods = Object.keys(cachedMethods).length
-        ? cachedMethods
-        : await loadProviderAuthMethods(getProviderAuthWorkerType());
-      const providerIds = Object.keys(authMethods).sort();
-      if (!providerIds.length) {
-        throw new Error(t("providers.no_providers_available"));
-      }
-
       const resolved = providerId?.trim() ?? "";
       if (!resolved) {
         throw new Error(t("providers.provider_id_required"));
+      }
+      assertPersonalCredentialAllowed(resolved);
+
+      const cachedMethods = state.providerAuthMethods;
+      const authMethods = restrictProviderAuthMethods(
+        Object.keys(cachedMethods).length
+          ? cachedMethods
+          : await loadProviderAuthMethods(getProviderAuthWorkerType()),
+      );
+      const providerIds = Object.keys(authMethods).sort();
+      if (!providerIds.length) {
+        throw new Error(t("providers.no_providers_available"));
       }
 
       const methods = authMethods[resolved];
@@ -1043,6 +1115,7 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
     if (!Number.isInteger(methodIndex) || methodIndex < 0) {
       throw new Error(t("providers.oauth_method_required"));
     }
+    assertPersonalCredentialAllowed(resolved);
 
     const waitForProviderConnection = async (timeoutMs = 15000, pollMs = 2000) => {
       const startedAt = Date.now();
@@ -1108,15 +1181,21 @@ export function createProviderAuthStore(options: CreateProviderAuthStoreOptions)
       throw new Error(t("providers.not_connected"));
     }
 
+    const resolved = providerId?.trim() ?? "";
+    if (!resolved) {
+      throw new Error(t("providers.provider_id_required"));
+    }
+
     const trimmed = apiKey.trim();
     if (!trimmed) {
       throw new Error(t("providers.api_key_required"));
     }
+    assertPersonalCredentialAllowed(resolved);
 
     try {
-      await c.auth.set({ providerID: providerId, auth: { type: "api", key: trimmed } });
+      await c.auth.set({ providerID: resolved, auth: { type: "api", key: trimmed } });
       await refreshProviders({ dispose: true });
-      return `${t("status.connected")} ${providerId}`;
+      return `${t("status.connected")} ${resolved}`;
     } catch (error) {
       const message = describeProviderError(error, t("providers.save_api_key_failed"));
       setStateField("providerAuthError", message);
