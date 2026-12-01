@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::net::TcpListener;
+use std::net::{IpAddr, TcpListener};
 use std::path::Path;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -145,6 +145,28 @@ mod tests {
     }
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let normalized = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if normalized.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    normalized
+        .parse::<IpAddr>()
+        .map(|addr| addr.is_loopback())
+        .unwrap_or(false)
+}
+
+// Auto-approve writes only while the server is reachable from this machine
+// alone. Once it is bound for remote access, anyone holding a collaborator
+// token can reach it, so their writes must wait for the host to approve them.
+fn approval_mode_for_host(host: &str) -> &'static str {
+    if is_loopback_host(host) {
+        "auto"
+    } else {
+        "manual"
+    }
+}
+
 pub fn build_openwork_args(
     host: &str,
     port: u16,
@@ -162,10 +184,8 @@ pub fn build_openwork_args(
         // different origins (localhost dev servers, tauri apps, web browsers).
         "--cors".to_string(),
         "*".to_string(),
-        // Auto-approve write operations when running from the desktop app.
-        // The user is already authenticated as host and in control of the UI.
         "--approval".to_string(),
-        "auto".to_string(),
+        approval_mode_for_host(host).to_string(),
     ];
 
     for workspace_path in workspace_paths {
