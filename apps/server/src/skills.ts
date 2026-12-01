@@ -1,5 +1,7 @@
-import { readdir, readFile, writeFile, mkdir, rm } from "node:fs/promises";
+import { lstat, open, readdir, mkdir, rm } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import type { Dirent } from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { SkillItem } from "./types.js";
@@ -8,6 +10,44 @@ import { exists } from "./utils.js";
 import { validateDescription, validateSkillName } from "./validators.js";
 import { ApiError } from "./errors.js";
 import { projectSkillsDir } from "./workspace-files.js";
+
+// O_NOFOLLOW / O_NONBLOCK are not defined on Windows; the lstat-vs-fstat
+// identity check still binds the opened object there.
+const O_NOFOLLOW = fsConstants.O_NOFOLLOW ?? 0;
+const O_NONBLOCK = fsConstants.O_NONBLOCK ?? 0;
+
+async function isRegularFile(path: string): Promise<boolean> {
+  try {
+    return (await lstat(path)).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function withRegularFile<T>(
+  path: string,
+  flags: number,
+  action: (handle: FileHandle) => Promise<T>,
+): Promise<T> {
+  const expected = await lstat(path, { bigint: true });
+  if (!expected.isFile()) {
+    throw new ApiError(400, "invalid_skill_file", `Skill file is not a regular file: ${path}`);
+  }
+  const handle = await open(path, flags | O_NOFOLLOW | O_NONBLOCK);
+  try {
+    const opened = await handle.stat({ bigint: true });
+    if (!opened.isFile() || opened.dev !== expected.dev || opened.ino !== expected.ino) {
+      throw new ApiError(409, "skill_file_changed", `Skill file changed while opening: ${path}`);
+    }
+    return await action(handle);
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function readSkillFile(path: string): Promise<string> {
+  return withRegularFile(path, fsConstants.O_RDONLY, (handle) => handle.readFile("utf8"));
+}
 
 async function findWorkspaceRoots(workspaceRoot: string): Promise<string[]> {
   const roots: string[] = [];
@@ -55,7 +95,12 @@ async function parseSkillEntry(
   entryName: string,
   scope: "project" | "global",
 ): Promise<SkillItem | null> {
-  const content = await readFile(skillPath, "utf8");
+  let content: string;
+  try {
+    content = await readSkillFile(skillPath);
+  } catch {
+    return null;
+  }
   const { data, body } = parseFrontmatter(content);
   const name = typeof data.name === "string" ? data.name : entryName;
   const description = typeof data.description === "string" ? data.description : "";
@@ -88,7 +133,7 @@ async function listSkillsInDir(dir: string, scope: "project" | "global"): Promis
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const skillPath = join(dir, entry.name, "SKILL.md");
-    if (await exists(skillPath)) {
+    if (await isRegularFile(skillPath)) {
       // Direct skill: <dir>/<name>/SKILL.md
       const item = await parseSkillEntry(skillPath, entry.name, scope);
       if (item) items.push(item);
@@ -107,7 +152,7 @@ async function listSkillsInDir(dir: string, scope: "project" | "global"): Promis
       for (const subEntry of subEntries) {
         if (!subEntry.isDirectory()) continue;
         const subSkillPath = join(domainDir, subEntry.name, "SKILL.md");
-        if (!(await exists(subSkillPath))) continue;
+        if (!(await isRegularFile(subSkillPath))) continue;
         const item = await parseSkillEntry(subSkillPath, subEntry.name, scope);
         if (item) items.push(item);
       }
@@ -181,8 +226,30 @@ export async function upsertSkill(
   const skillDir = join(baseDir, name);
   await mkdir(skillDir, { recursive: true });
   const skillPath = join(skillDir, "SKILL.md");
-  const existed = await exists(skillPath);
-  await writeFile(skillPath, content.endsWith("\n") ? content : content + "\n", "utf8");
+  const next = content.endsWith("\n") ? content : content + "\n";
+  let existed = true;
+  try {
+    await lstat(skillPath);
+  } catch {
+    existed = false;
+  }
+  if (existed) {
+    await withRegularFile(skillPath, fsConstants.O_WRONLY, async (handle) => {
+      await handle.truncate(0);
+      await handle.writeFile(next, "utf8");
+    });
+  } else {
+    const handle = await open(
+      skillPath,
+      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW,
+      0o666,
+    );
+    try {
+      await handle.writeFile(next, "utf8");
+    } finally {
+      await handle.close();
+    }
+  }
   return { path: skillPath, action: existed ? "updated" : "added" };
 }
 

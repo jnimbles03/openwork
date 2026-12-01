@@ -217,6 +217,31 @@ function parseManagedSkillMetadata(content: string, fallbackName: string) {
   };
 }
 
+// Reads a skill file without following a symlink in its final component and
+// only if the opened file is the regular file that lstat saw.
+function readRegularSkillFile(filePath: string) {
+  const expected = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+  if (!expected?.isFile()) {
+    return null;
+  }
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!opened.isFile() || opened.dev !== expected.dev || opened.ino !== expected.ino) {
+      return null;
+    }
+    return fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 function readManagedSkillFiles(rootDir: string | null) {
   if (!rootDir || !fs.existsSync(rootDir)) {
     return [] as Array<{ content: string; key: string; path: string }>;
@@ -232,8 +257,11 @@ function readManagedSkillFiles(rootDir: string | null) {
         continue;
       }
       const direct = path.join(directory, entry.name, "SKILL.md");
-      if (fs.existsSync(direct) && fs.statSync(direct).isFile()) {
-        items.push({ content: fs.readFileSync(direct, "utf8"), key: entry.name, path: direct });
+      if (fs.existsSync(direct) && fs.lstatSync(direct).isFile()) {
+        const content = readRegularSkillFile(direct);
+        if (content !== null) {
+          items.push({ content, key: entry.name, path: direct });
+        }
         continue;
       }
       visit(path.join(directory, entry.name), depth + 1);
