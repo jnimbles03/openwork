@@ -57,7 +57,7 @@ import {
   workspaceSetSelected,
   type WorkspaceInfo,
 } from "../../app/lib/desktop";
-import { isDesktopProviderBlocked } from "../../app/cloud/desktop-app-restrictions";
+import { isDesktopProviderAllowed } from "../../app/cloud/desktop-app-restrictions";
 import { useCheckDesktopRestriction, useDesktopConfig } from "../domains/cloud/desktop-config-provider";
 import { useCloudProviderAutoSync } from "../domains/cloud/use-cloud-provider-auto-sync";
 import { isDesktopRuntime, isElectronRuntime, isMacPlatform, normalizeDirectoryPath, safeStringify } from "../../app/utils";
@@ -379,6 +379,7 @@ export function SettingsRoute() {
     providerConnectedIds: [] as string[],
     disabledProviders: [] as string[],
     developerMode: false,
+    checkRestriction: checkDesktopRestriction,
   });
 
   const selectedWorkspace = useMemo(
@@ -414,6 +415,7 @@ export function SettingsRoute() {
     providerConnectedIds,
     disabledProviders,
     developerMode,
+    checkRestriction: checkDesktopRestriction,
   };
 
   const activeReloadBlockingSessions = useMemo(
@@ -545,6 +547,7 @@ export function SettingsRoute() {
             action: "updated",
           });
         },
+        checkRestriction: (input) => routeStateRef.current.checkRestriction(input),
       }),
     [openworkServerStore, reloadCoordinator.markReloadRequired],
   );
@@ -663,6 +666,23 @@ export function SettingsRoute() {
       cancelled = true;
     };
   }, [modelPickerOpen, opencodeClient, selectedWorkspaceRoot]);
+
+  const restrictToCloudModels = checkDesktopRestriction({ restriction: "disallowNonCloudModels" });
+  useEffect(() => {
+    if (!modelPickerOpen || !restrictToCloudModels) return;
+    void providerAuthStore.refreshCloudOrgProviders().catch(() => undefined);
+  }, [modelPickerOpen, providerAuthStore, restrictToCloudModels]);
+
+  const allowedModelOptions = useMemo(() => {
+    const cloudProviderIds = new Set(providerAuthSnapshot.cloudProviderIds);
+    return modelOptions.filter((option) =>
+      isDesktopProviderAllowed({
+        providerId: option.providerID,
+        checkRestriction: checkDesktopRestriction,
+        cloudProviderIds,
+      }),
+    );
+  }, [checkDesktopRestriction, modelOptions, providerAuthSnapshot.cloudProviderIds]);
 
   useEffect(() => {
     local.setUi((previous) => ({ ...previous, view: "settings", tab: route.tab }));
@@ -857,6 +877,7 @@ export function SettingsRoute() {
     extensionsStore.syncFromOptions();
   }, [
     activeClient,
+    checkDesktopRestriction,
     connectionsStore,
     extensionsStore,
     openworkServerStore,
@@ -1361,16 +1382,7 @@ export function SettingsRoute() {
         error={providerAuthSnapshot.providerAuthError}
         preferredProviderId={providerAuthSnapshot.providerAuthPreferredProviderId}
         workerType={providerAuthSnapshot.providerAuthWorkerType}
-        // Hide any provider the org blocks at the desktop layer so users
-        // can't connect a forbidden one (dev #1505). Same helper covers
-        // opencode-provider gating via the `blockZenModel` restriction.
-        providers={providerAuthSnapshot.providerAuthProviders.filter(
-          (provider) =>
-            !isDesktopProviderBlocked({
-              providerId: provider.id,
-              checkRestriction: checkDesktopRestriction,
-            }),
-        )}
+        providers={providerAuthSnapshot.providerAuthProviders}
         connectedProviderIds={providerConnectedIds}
         authMethods={providerAuthSnapshot.providerAuthMethods}
         onSelect={providerAuthStore.startProviderAuth}
@@ -1416,8 +1428,8 @@ export function SettingsRoute() {
       />
       <ModelPickerModal
         open={modelPickerOpen}
-        options={modelOptions}
-        filteredOptions={modelOptions.filter((opt) => {
+        options={allowedModelOptions}
+        filteredOptions={allowedModelOptions.filter((opt) => {
           const q = modelPickerQuery.trim().toLowerCase();
           if (!q) return true;
           return (

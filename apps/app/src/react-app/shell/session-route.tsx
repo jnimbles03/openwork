@@ -57,8 +57,9 @@ import { t } from "../../i18n";
 import { useLocal } from "../kernel/local-provider";
 import { usePlatform } from "../kernel/platform";
 import { SessionPage } from "../domains/session/chat/session-page";
-import { isDesktopProviderBlocked } from "../../app/cloud/desktop-app-restrictions";
+import { isDesktopProviderAllowed } from "../../app/cloud/desktop-app-restrictions";
 import { useCheckDesktopRestriction } from "../domains/cloud/desktop-config-provider";
+import { useCloudOrgProviderIds } from "../domains/cloud/use-cloud-org-provider-ids";
 import { useRestrictionNotice } from "../domains/cloud/restriction-notice-provider";
 import { ReactSessionRuntime } from "../domains/session/sync/runtime-sync";
 import { buildOpenworkEnvSystemContext } from "../domains/session/sync/env-context";
@@ -1162,28 +1163,22 @@ export function SessionRoute() {
   // Apply org-level restrictions (dev #1505) on top of the raw model list
   // so the picker never surfaces blocked options:
   //   - `blockZenModel` hides the built-in OpenCode provider entries
-  //   - `disallowNonCloudModels` hides providers that aren't currently
-  //     connected via cloud (a provider with models[] filled counts as
-  //     connected in this list — see the loader above)
-  const allowedModelOptions = useMemo(() => {
-    const restrictToCloud = checkDesktopRestriction({
-      restriction: "disallowNonCloudModels",
-    });
-    return modelOptions.filter((option) => {
-      if (
-        isDesktopProviderBlocked({
+  //   - `disallowNonCloudModels` keeps only the org's cloud providers
+  const restrictToCloudModels = checkDesktopRestriction({
+    restriction: "disallowNonCloudModels",
+  });
+  const cloudOrgProviderIds = useCloudOrgProviderIds(restrictToCloudModels);
+  const allowedModelOptions = useMemo(
+    () =>
+      modelOptions.filter((option) =>
+        isDesktopProviderAllowed({
           providerId: option.providerID,
           checkRestriction: checkDesktopRestriction,
-        })
-      ) {
-        return false;
-      }
-      if (restrictToCloud && !option.isConnected) {
-        return false;
-      }
-      return true;
-    });
-  }, [checkDesktopRestriction, modelOptions]);
+          cloudProviderIds: cloudOrgProviderIds,
+        }),
+      ),
+    [checkDesktopRestriction, cloudOrgProviderIds, modelOptions],
+  );
 
   const listSlashCommands = useCallback(async (): Promise<SlashCommandOption[]> => {
     // engineReloadVersion is included so the callback identity changes after
