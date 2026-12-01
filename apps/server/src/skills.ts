@@ -1,6 +1,6 @@
 import { readdir, readFile, writeFile, mkdir, rm } from "node:fs/promises";
 import type { Dirent } from "node:fs";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { homedir } from "node:os";
 import type { SkillItem } from "./types.js";
 import { parseFrontmatter, buildFrontmatter } from "./frontmatter.js";
@@ -9,18 +9,38 @@ import { validateDescription, validateSkillName } from "./validators.js";
 import { ApiError } from "./errors.js";
 import { projectSkillsDir } from "./workspace-files.js";
 
-async function findWorkspaceRoots(workspaceRoot: string): Promise<string[]> {
+export type SkillListAccess = {
+  includeGlobal?: boolean;
+  hostAccess?: boolean;
+};
+
+function isSameOrAncestor(candidate: string, target: string): boolean {
+  const rel = relative(candidate, target);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+async function findWorkspaceRoots(workspaceRoot: string, hostAccess: boolean): Promise<string[]> {
+  const start = resolve(workspaceRoot);
   const roots: string[] = [];
-  let current = resolve(workspaceRoot);
+  let current = start;
+  let reachedGitRoot = false;
   while (true) {
     roots.push(current);
     const gitPath = join(current, ".git");
-    if (await exists(gitPath)) break;
+    if (await exists(gitPath)) {
+      reachedGitRoot = true;
+      break;
+    }
     const parent = resolve(current, "..");
     if (parent === current) break;
     current = parent;
   }
-  return roots;
+  if (hostAccess) return roots;
+  // Without host access, only walk up inside the workspace's own git repository, and never into the
+  // home directory: ~/.claude/skills is the host's global skill directory.
+  if (!reachedGitRoot) return [start];
+  const home = resolve(homedir());
+  return roots.filter((root) => root === start || !isSameOrAncestor(root, home));
 }
 
 const extractTriggerFromBody = (body: string) => {
@@ -116,8 +136,10 @@ async function listSkillsInDir(dir: string, scope: "project" | "global"): Promis
   return items;
 }
 
-export async function listSkills(workspaceRoot: string, includeGlobal: boolean): Promise<SkillItem[]> {
-  const roots = await findWorkspaceRoots(workspaceRoot);
+export async function listSkills(workspaceRoot: string, access: SkillListAccess = {}): Promise<SkillItem[]> {
+  const hostAccess = access.hostAccess === true;
+  const includeGlobal = hostAccess && access.includeGlobal === true;
+  const roots = await findWorkspaceRoots(workspaceRoot, hostAccess);
   const items: SkillItem[] = [];
   for (const root of roots) {
     const opencodeDir = join(root, ".opencode", "skills");
