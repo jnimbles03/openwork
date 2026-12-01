@@ -7,7 +7,7 @@ import { z } from "zod"
 import { db } from "../../db.js"
 import { jsonValidator, paramValidator, queryValidator, requireUserMiddleware, resolveUserOrganizationsMiddleware } from "../../middleware/index.js"
 import { denTypeIdSchema, emptyResponse, forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
-import { getOrganizationLimitStatus } from "../../organization-limits.js"
+import { reserveOrganizationLimitSeat, type OrganizationLimitTransaction } from "../../organization-limits.js"
 import type { WorkerRouteVariables } from "./shared.js"
 import {
   continueCloudProvisioning,
@@ -189,58 +189,62 @@ export function registerWorkerCoreRoutes<T extends { Variables: WorkerRouteVaria
       return c.json({ error: "workspace_path_required" }, 400)
     }
 
-    if (input.destination === "cloud") {
-      const workerLimit = await getOrganizationLimitStatus(orgId, "workers")
-      if (workerLimit.exceeded) {
-        return c.json({
-          error: "org_limit_reached",
-          limitType: "workers",
-          limit: workerLimit.limit,
-          currentCount: workerLimit.currentCount,
-          message: `This workspace currently supports up to ${workerLimit.limit} workers. Contact support to increase the limit.`,
-        }, 409)
-      }
-    }
-
     const workerId = createDenTypeId("worker")
     const workerStatus = input.destination === "cloud" ? "provisioning" : "healthy"
-
-    await db.insert(WorkerTable).values({
-      id: workerId,
-      org_id: orgId,
-      created_by_user_id: user.id,
-      name: input.name,
-      description: input.description,
-      destination: input.destination,
-      status: workerStatus,
-      image_version: input.imageVersion,
-      workspace_path: input.workspacePath,
-      sandbox_backend: input.sandboxBackend,
-    })
-
     const hostToken = token()
     const clientToken = token()
     const activityToken = token()
-    await db.insert(WorkerTokenTable).values([
-      {
-        id: createDenTypeId("workerToken"),
-        worker_id: workerId,
-        scope: "host",
-        token: hostToken,
-      },
-      {
-        id: createDenTypeId("workerToken"),
-        worker_id: workerId,
-        scope: "client",
-        token: clientToken,
-      },
-      {
-        id: createDenTypeId("workerToken"),
-        worker_id: workerId,
-        scope: "activity",
-        token: activityToken,
-      },
-    ])
+
+    const insertWorker = async (tx: OrganizationLimitTransaction) => {
+      await tx.insert(WorkerTable).values({
+        id: workerId,
+        org_id: orgId,
+        created_by_user_id: user.id,
+        name: input.name,
+        description: input.description,
+        destination: input.destination,
+        status: workerStatus,
+        image_version: input.imageVersion,
+        workspace_path: input.workspacePath,
+        sandbox_backend: input.sandboxBackend,
+      })
+
+      await tx.insert(WorkerTokenTable).values([
+        {
+          id: createDenTypeId("workerToken"),
+          worker_id: workerId,
+          scope: "host",
+          token: hostToken,
+        },
+        {
+          id: createDenTypeId("workerToken"),
+          worker_id: workerId,
+          scope: "client",
+          token: clientToken,
+        },
+        {
+          id: createDenTypeId("workerToken"),
+          worker_id: workerId,
+          scope: "activity",
+          token: activityToken,
+        },
+      ])
+    }
+
+    if (input.destination === "cloud") {
+      const reservation = await reserveOrganizationLimitSeat(orgId, "workers", insertWorker)
+      if (!reservation.reserved) {
+        return c.json({
+          error: "org_limit_reached",
+          limitType: "workers",
+          limit: reservation.limit,
+          currentCount: reservation.currentCount,
+          message: `This workspace currently supports up to ${reservation.limit} workers. Contact support to increase the limit.`,
+        }, 409)
+      }
+    } else {
+      await db.transaction(insertWorker)
+    }
 
     if (input.destination === "cloud") {
       void continueCloudProvisioning({
