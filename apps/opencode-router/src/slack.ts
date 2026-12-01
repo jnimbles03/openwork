@@ -9,7 +9,7 @@ import { WebClient } from "@slack/web-api";
 import type { Config, SlackIdentity } from "./config.js";
 import { classifyDeliveryError, withDeliveryRetry } from "./delivery.js";
 import type { InboundMessagePart, MediaKind, MessageDeliveryResult, OutboundMessagePart } from "./media.js";
-import type { MediaStore } from "./media-store.js";
+import { assertMediaWithinLimit, resolveMediaMaxBytes, type MediaStore } from "./media-store.js";
 
 export type InboundMessage = {
   channel: "slack";
@@ -176,6 +176,8 @@ export function createSlackAdapter(
     }
 
     try {
+      const maxBytes = resolveMediaMaxBytes();
+      assertMediaWithinLimit(candidate.sizeBytes, maxBytes);
       const stored = await withDeliveryRetry(
         "slack.download",
         () =>
@@ -188,6 +190,8 @@ export function createSlackAdapter(
             headers: {
               Authorization: `Bearer ${botToken}`,
             },
+            maxBytes,
+            ...(typeof candidate.sizeBytes === "number" ? { declaredSizeBytes: candidate.sizeBytes } : {}),
             ...(candidate.filename ? { filename: candidate.filename } : {}),
             ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
           }),

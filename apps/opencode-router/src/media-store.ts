@@ -11,6 +11,26 @@ export type StoredMediaFile = {
   mimeType?: string;
 };
 
+export const DEFAULT_MEDIA_MAX_BYTES = 50 * 1024 * 1024;
+
+export function resolveMediaMaxBytes(): number {
+  const raw = Number.parseInt(process.env.OPENCODE_ROUTER_MAX_MEDIA_BYTES ?? "", 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_MEDIA_MAX_BYTES;
+}
+
+export function mediaTooLargeError(sizeBytes: number | null, maxBytes: number): Error & { status: number } {
+  const detail = sizeBytes === null ? `more than ${maxBytes}` : `${sizeBytes} > ${maxBytes}`;
+  const error = new Error(`Media exceeds maximum allowed size (${detail} bytes)`) as Error & { status: number };
+  error.status = 413;
+  return error;
+}
+
+export function assertMediaWithinLimit(sizeBytes: number | undefined, maxBytes: number): void {
+  if (typeof sizeBytes === "number" && Number.isFinite(sizeBytes) && sizeBytes > maxBytes) {
+    throw mediaTooLargeError(sizeBytes, maxBytes);
+  }
+}
+
 function sanitizeSegment(value: string): string {
   const safe = value.replace(/[^a-zA-Z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "");
   return safe || "unknown";
@@ -41,6 +61,38 @@ function sanitizeFilename(filename: string, fallbackPrefix: string, fallbackExt:
   if (!base) return `${fallbackPrefix}${fallbackExt}`;
   if (extname(base)) return base;
   return `${base}${fallbackExt}`;
+}
+
+async function readBodyWithLimit(response: Response, maxBytes: number): Promise<Uint8Array> {
+  if (!response.body) return new Uint8Array(0);
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        throw mediaTooLargeError(null, maxBytes);
+      }
+      chunks.push(value);
+    }
+  } catch (error) {
+    await reader.cancel().catch(() => undefined);
+    throw error;
+  } finally {
+    reader.releaseLock();
+  }
+
+  const buffer = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    buffer.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return buffer;
 }
 
 export class MediaStore {
@@ -102,27 +154,50 @@ export class MediaStore {
     headers?: Record<string, string>;
     filename?: string;
     mimeType?: string;
+    declaredSizeBytes?: number;
+    maxBytes?: number;
   }): Promise<StoredMediaFile> {
-    const response = await fetch(input.url, {
-      headers: input.headers,
-    });
+    const maxBytes =
+      typeof input.maxBytes === "number" && Number.isFinite(input.maxBytes) && input.maxBytes > 0
+        ? Math.floor(input.maxBytes)
+        : resolveMediaMaxBytes();
+    assertMediaWithinLimit(input.declaredSizeBytes, maxBytes);
 
-    if (!response.ok) {
-      const error = new Error(`Failed to download media (${response.status})`) as Error & {
-        status?: number;
-      };
-      error.status = response.status;
+    const controller = new AbortController();
+    let buffer: Uint8Array;
+    let mimeType: string | undefined;
+    try {
+      const response = await fetch(input.url, {
+        headers: input.headers,
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        const error = new Error(`Failed to download media (${response.status})`) as Error & {
+          status?: number;
+        };
+        error.status = response.status;
+        throw error;
+      }
+
+      const contentLength = response.headers.get("content-length");
+      if (contentLength !== null && contentLength.trim() !== "") {
+        assertMediaWithinLimit(Number(contentLength), maxBytes);
+      }
+
+      mimeType = input.mimeType || response.headers.get("content-type") || undefined;
+      buffer = await readBodyWithLimit(response, maxBytes);
+    } catch (error) {
+      controller.abort();
       throw error;
     }
 
-    const mimeType = input.mimeType || response.headers.get("content-type") || undefined;
-    const arrayBuffer = await response.arrayBuffer();
     return this.saveInboundBuffer({
       channel: input.channel,
       identityId: input.identityId,
       peerId: input.peerId,
       kind: input.kind,
-      buffer: new Uint8Array(arrayBuffer),
+      buffer,
       ...(input.filename ? { filename: input.filename } : {}),
       ...(mimeType ? { mimeType } : {}),
     });
