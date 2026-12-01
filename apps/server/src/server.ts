@@ -7,7 +7,7 @@ import { ApprovalService } from "./approvals.js";
 import { addPlugin, listPlugins, normalizePluginSpec, removePlugin } from "./plugins.js";
 import { sanitizePortableOpencodeConfig } from "./portable-opencode.js";
 import { addMcp, listMcp, removeMcp, setMcpEnabled } from "./mcp.js";
-import { deleteSkill, listSkills, upsertSkill } from "./skills.js";
+import { deleteSkill, listSkills, listSkillsWithContent, readSkill, upsertSkill } from "./skills.js";
 import { installHubSkill, listHubSkills } from "./skill-hub.js";
 import { deleteCommand, listCommands, repairCommands, upsertCommand } from "./commands.js";
 import { ApiError, formatError } from "./errors.js";
@@ -2449,13 +2449,11 @@ function createRoutes(
     if (!name) {
       throw new ApiError(400, "invalid_skill_name", "Skill name is required");
     }
-    const items = await listSkills(workspace.path, includeGlobal);
-    const item = items.find((skill) => skill.name === name);
-    if (!item) {
+    const skill = await readSkill(workspace.path, name, includeGlobal);
+    if (!skill) {
       throw new ApiError(404, "skill_not_found", `Skill not found: ${name}`);
     }
-    const content = await readFile(item.path, "utf8");
-    return jsonResponse({ item, content });
+    return jsonResponse({ item: skill.item, content: skill.content });
   });
 
   addRoute(routes, "POST", "/workspace/:id/skills", "client", async (ctx) => {
@@ -3306,7 +3304,7 @@ async function exportWorkspace(
   const rawOpencode = await readOpencodeConfig(workspace.path);
   let opencode = sanitizePortableOpencodeConfig(rawOpencode);
   const openwork = sanitizeOpenworkTemplateConfig(await readOpenworkConfig(workspace.path));
-  const skills = await listSkills(workspace.path, false);
+  const skills = await listSkillsWithContent(workspace.path, false);
   const commands = await listCommands(workspace.path, "workspace");
   let files = await listPortableFiles(workspace.path);
   const warnings = collectWorkspaceExportWarnings({ opencode: rawOpencode, files });
@@ -3323,13 +3321,11 @@ async function exportWorkspace(
     opencode = sanitized.opencode;
     files = sanitized.files;
   }
-  const skillContents = await Promise.all(
-    skills.map(async (skill) => ({
-      name: skill.name,
-      description: skill.description,
-      content: await readFile(skill.path, "utf8"),
-    })),
-  );
+  const skillContents = skills.map(({ item, content }) => ({
+    name: item.name,
+    description: item.description,
+    content,
+  }));
   const commandContents = await Promise.all(
     commands.map(async (command) => ({
       name: command.name,

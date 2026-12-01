@@ -338,6 +338,7 @@ In OpenWork, the long-term direction is:
 
 - Use the OpenWork server (`/apps/server/`) as the single API surface for filesystem-backed operations.
 - Treat Tauri-only file operations as an implementation detail / convenience fallback, not a separate feature set.
+- Workspace skill routes (`/workspace/:id/skills*`, workspace export) only read project skills from the workspace folder itself (`.opencode/skills`, `.claude/skills`), never from parent folders, and refuse skill files whose real path leaves that folder. Host-level skills are only included when the client asks for `includeGlobal`.
 
 This ensures the same UI flows work on desktop, mobile, and web clients, with approvals and auditing handled centrally.
 
