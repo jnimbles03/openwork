@@ -109,7 +109,7 @@ test("createSlackAdapter routes DM + app mentions", async () => {
       appToken: "xapp-test",
       enabled: true,
     },
-    { groupsEnabled: false },
+    { groupsEnabled: true },
     logger,
     async (msg) => inbound.push(msg),
     { WebClient: FakeWebClient, SocketModeClient: FakeSocketModeClient },
