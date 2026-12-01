@@ -178,6 +178,18 @@ function buildConnectUrls(port) {
   };
 }
 
+function isLoopbackHost(host) {
+  const normalized = String(host ?? "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (normalized === "localhost" || normalized === "::1") return true;
+  return net.isIPv4(normalized) && normalized.startsWith("127.");
+}
+
+// Anyone holding a collaborator token can reach a server bound beyond
+// loopback, so its writes must wait for the host to approve them.
+function approvalModeForHost(host) {
+  return isLoopbackHost(host) ? "auto" : "manual";
+}
+
 function targetTriple() {
   if (process.platform === "darwin") {
     return process.arch === "arm64" ? "aarch64-apple-darwin" : "x86_64-apple-darwin";
@@ -892,7 +904,7 @@ export function createRuntimeManager({ app, desktopRoot, listLocalWorkspacePaths
       "--cors",
       "*",
       "--approval",
-      "auto",
+      approvalModeForHost(host),
       ...workspacePaths.flatMap((workspacePath) => ["--workspace", workspacePath]),
       ...(options.opencodeBaseUrl ? ["--opencode-base-url", options.opencodeBaseUrl] : []),
       ...(activeWorkspace ? ["--opencode-directory", activeWorkspace] : []),

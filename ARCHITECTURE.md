@@ -341,6 +341,8 @@ In OpenWork, the long-term direction is:
 
 This ensures the same UI flows work on desktop, mobile, and web clients, with approvals and auditing handled centrally.
 
+Desktop-hosted servers auto-approve writes only while bound to loopback. Enabling remote access rebinds the server to `0.0.0.0` in manual approval mode: writes from collaborator tokens wait for the host to answer `/approvals`, while owner-token requests (the host's own UI) proceed directly.
+
 ## OpenCode Integration (Exact SDK + APIs)
 
 OpenWork uses the official JavaScript/TypeScript SDK:

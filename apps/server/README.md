@@ -143,7 +143,8 @@ Auth policy:
 
 ## Approvals
 
-All writes are gated by host approval.
+All writes are gated by host approval. Requests made with an `owner` token are allowed
+without queueing, since owners can already answer any pending approval.
 
 Host APIs accept either:
 
@@ -156,3 +157,7 @@ Approvals endpoints:
 - `POST /approvals/:id` with `{ "reply": "allow" | "deny" }`
 
 Set `OPENWORK_APPROVAL_MODE=auto` to auto-approve during local development.
+
+The desktop app passes `--approval auto` only while the server is bound to loopback. When
+remote access is enabled it binds `0.0.0.0` and passes `--approval manual`, so writes from
+collaborator tokens wait for the host to approve them.
