@@ -51,14 +51,19 @@ import {
   pickDirectory,
   resolveWorkspaceListSelectedId,
   workspaceBootstrap,
-  workspaceCreate,
-  workspaceCreateRemote,
   workspaceSetRuntimeActive,
   workspaceSetSelected,
   type WorkspaceInfo,
 } from "../../app/lib/desktop";
 import { isDesktopProviderBlocked } from "../../app/cloud/desktop-app-restrictions";
 import { useCheckDesktopRestriction, useDesktopConfig } from "../domains/cloud/desktop-config-provider";
+import { useRestrictionNotice } from "../domains/cloud/restriction-notice-provider";
+import {
+  createLocalWorkspaceWithinPolicy,
+  createRemoteWorkspaceWithinPolicy,
+  isWorkspaceCreateRestrictedError,
+  WORKSPACE_LIMIT_NOTICE,
+} from "../domains/workspace/workspace-create-policy";
 import { useCloudProviderAutoSync } from "../domains/cloud/use-cloud-provider-auto-sync";
 import { isDesktopRuntime, isElectronRuntime, isMacPlatform, normalizeDirectoryPath, safeStringify } from "../../app/utils";
 import { CreateWorkspaceModal } from "../domains/workspace/create-workspace-modal";
@@ -311,6 +316,7 @@ export function SettingsRoute() {
   const platform = usePlatform();
   const checkDesktopRestriction = useCheckDesktopRestriction();
   const desktopConfig = useDesktopConfig();
+  const restrictionNotice = useRestrictionNotice();
   const reloadCoordinator = useReloadCoordinator();
   const route = parseSettingsPath(location.pathname);
 
@@ -960,7 +966,19 @@ export function SettingsRoute() {
     await refreshRouteState();
   };
 
+  const showWorkspaceLimitNotice = () => {
+    setCreateWorkspaceOpen(false);
+    restrictionNotice.show(WORKSPACE_LIMIT_NOTICE);
+  };
+
   const handleOpenCreateWorkspace = () => {
+    if (
+      workspaces.length > 0 &&
+      checkDesktopRestriction({ restriction: "blockMultipleWorkspaces" })
+    ) {
+      showWorkspaceLimitNotice();
+      return;
+    }
     setCreateWorkspaceError(null);
     setCreateWorkspaceRemoteError(null);
     setCreateWorkspaceOpen(true);
@@ -972,10 +990,10 @@ export function SettingsRoute() {
     setCreateWorkspaceError(null);
     try {
       const workspaceName = folderNameFromPath(folder);
-      const list = await workspaceCreate({
-        folderPath: folder,
-        name: workspaceName,
-        preset,
+      const list = await createLocalWorkspaceWithinPolicy({
+        resolveRestriction: desktopConfig.resolveRestriction,
+        knownWorkspaceCount: workspaces.length,
+        workspace: { folderPath: folder, name: workspaceName, preset },
       });
       const createdId = resolveWorkspaceListSelectedId(list) || list.workspaces[list.workspaces.length - 1]?.id || "";
       if (createdId) {
@@ -995,6 +1013,10 @@ export function SettingsRoute() {
       setCreateWorkspaceOpen(false);
       await refreshRouteState();
     } catch (error) {
+      if (isWorkspaceCreateRestrictedError(error)) {
+        showWorkspaceLimitNotice();
+        return;
+      }
       setCreateWorkspaceError(describeWorkspaceCreateError(error));
     } finally {
       setCreateWorkspaceBusy(false);
@@ -1012,13 +1034,17 @@ export function SettingsRoute() {
     setCreateWorkspaceRemoteBusy(true);
     setCreateWorkspaceRemoteError(null);
     try {
-      const list = await workspaceCreateRemote({
-        baseUrl: baseUrlValue,
-        openworkHostUrl: baseUrlValue,
-        openworkToken: input.openworkToken?.trim() || null,
-        displayName: input.displayName?.trim() || null,
-        directory: input.directory?.trim() || null,
-        remoteType: "openwork",
+      const list = await createRemoteWorkspaceWithinPolicy({
+        resolveRestriction: desktopConfig.resolveRestriction,
+        knownWorkspaceCount: workspaces.length,
+        workspace: {
+          baseUrl: baseUrlValue,
+          openworkHostUrl: baseUrlValue,
+          openworkToken: input.openworkToken?.trim() || null,
+          displayName: input.displayName?.trim() || null,
+          directory: input.directory?.trim() || null,
+          remoteType: "openwork",
+        },
       });
       const createdId = resolveWorkspaceListSelectedId(list) || list.workspaces[list.workspaces.length - 1]?.id || "";
       if (createdId) {
@@ -1029,6 +1055,10 @@ export function SettingsRoute() {
       await refreshRouteState();
       return true;
     } catch (error) {
+      if (isWorkspaceCreateRestrictedError(error)) {
+        showWorkspaceLimitNotice();
+        return false;
+      }
       setCreateWorkspaceRemoteError(error instanceof Error ? error.message : t("app.unknown_error"));
       return false;
     } finally {

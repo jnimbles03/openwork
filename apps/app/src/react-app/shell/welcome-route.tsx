@@ -6,15 +6,21 @@ import { t } from "../../i18n";
 import {
   pickDirectory,
   resolveWorkspaceListSelectedId,
-  workspaceCreate,
-  workspaceCreateRemote,
   workspaceSetRuntimeActive,
   workspaceSetSelected,
 } from "../../app/lib/desktop";
 import { isDesktopRuntime } from "../../app/utils";
 import { useLocal } from "../kernel/local-provider";
 import { WelcomePage } from "../domains/onboarding/welcome-page";
+import { useResolveDesktopRestriction } from "../domains/cloud/desktop-config-provider";
+import { useRestrictionNotice } from "../domains/cloud/restriction-notice-provider";
 import { CreateWorkspaceModal } from "../domains/workspace/create-workspace-modal";
+import {
+  createLocalWorkspaceWithinPolicy,
+  createRemoteWorkspaceWithinPolicy,
+  isWorkspaceCreateRestrictedError,
+  WORKSPACE_LIMIT_NOTICE,
+} from "../domains/workspace/workspace-create-policy";
 import { resolveOpenworkConnection } from "./openwork-connection";
 import { createOpenworkServerClient } from "../../app/lib/openwork-server";
 import { writeActiveWorkspaceId } from "./session-memory";
@@ -36,6 +42,8 @@ function folderNameFromPath(path: string) {
 export function WelcomeRoute() {
   const navigate = useNavigate();
   const local = useLocal();
+  const resolveDesktopRestriction = useResolveDesktopRestriction();
+  const restrictionNotice = useRestrictionNotice();
   const [modalOpen, setModalOpen] = useState(false);
   const [createBusy, setCreateBusy] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
@@ -60,10 +68,9 @@ export function WelcomeRoute() {
       setCreateError(null);
       try {
         const workspaceName = folderNameFromPath(folder);
-        const list = await workspaceCreate({
-          folderPath: folder,
-          name: workspaceName,
-          preset: "starter",
+        const list = await createLocalWorkspaceWithinPolicy({
+          resolveRestriction: resolveDesktopRestriction,
+          workspace: { folderPath: folder, name: workspaceName, preset: "starter" },
         });
         const createdId =
           resolveWorkspaceListSelectedId(list) ||
@@ -99,6 +106,11 @@ export function WelcomeRoute() {
         setModalOpen(false);
         navigate("/settings/general", { replace: true });
       } catch (error) {
+        if (isWorkspaceCreateRestrictedError(error)) {
+          setModalOpen(false);
+          restrictionNotice.show(WORKSPACE_LIMIT_NOTICE);
+          return;
+        }
         setCreateError(
           error instanceof Error ? error.message : "Failed to create workspace.",
         );
@@ -106,7 +118,7 @@ export function WelcomeRoute() {
         setCreateBusy(false);
       }
     },
-    [markOnboardingComplete, navigate],
+    [markOnboardingComplete, navigate, resolveDesktopRestriction, restrictionNotice],
   );
 
   const handleCreateRemote = useCallback(
@@ -121,13 +133,16 @@ export function WelcomeRoute() {
       setRemoteBusy(true);
       setRemoteError(null);
       try {
-        const list = await workspaceCreateRemote({
-          baseUrl: baseUrlValue,
-          openworkHostUrl: baseUrlValue,
-          openworkToken: input.openworkToken?.trim() || null,
-          displayName: input.displayName?.trim() || null,
-          directory: input.directory?.trim() || null,
-          remoteType: "openwork",
+        const list = await createRemoteWorkspaceWithinPolicy({
+          resolveRestriction: resolveDesktopRestriction,
+          workspace: {
+            baseUrl: baseUrlValue,
+            openworkHostUrl: baseUrlValue,
+            openworkToken: input.openworkToken?.trim() || null,
+            displayName: input.displayName?.trim() || null,
+            directory: input.directory?.trim() || null,
+            remoteType: "openwork",
+          },
         });
         const createdId =
           resolveWorkspaceListSelectedId(list) ||
@@ -143,6 +158,11 @@ export function WelcomeRoute() {
         navigate("/session", { replace: true });
         return true;
       } catch (error) {
+        if (isWorkspaceCreateRestrictedError(error)) {
+          setModalOpen(false);
+          restrictionNotice.show(WORKSPACE_LIMIT_NOTICE);
+          return false;
+        }
         setRemoteError(
           error instanceof Error ? error.message : "Connection failed.",
         );
@@ -151,7 +171,7 @@ export function WelcomeRoute() {
         setRemoteBusy(false);
       }
     },
-    [markOnboardingComplete, navigate],
+    [markOnboardingComplete, navigate, resolveDesktopRestriction, restrictionNotice],
   );
 
   return (
