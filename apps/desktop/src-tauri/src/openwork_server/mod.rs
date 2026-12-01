@@ -732,4 +732,15 @@ mod tests {
         let _ = fs::remove_file(path);
         let _ = fs::remove_dir_all(workspace);
     }
+
+    #[test]
+    fn remote_access_does_not_advertise_cleartext_http() {
+        let (connect_url, mdns_url, lan_url) = build_urls(8787);
+        let advertised: Vec<String> = [connect_url, mdns_url, lan_url].into_iter().flatten().collect();
+        let cleartext: Vec<&String> = advertised.iter().filter(|url| url.starts_with("http://")).collect();
+        assert!(
+            cleartext.is_empty(),
+            "tauri remote access advertised a cleartext http URL: {cleartext:?}"
+        );
+    }
 }
