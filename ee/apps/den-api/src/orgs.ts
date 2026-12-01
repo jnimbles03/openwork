@@ -136,6 +136,13 @@ export function roleIncludesOwner(roleValue: string) {
   return hasRole(roleValue, "owner")
 }
 
+// Member and invitation roles are stored as comma-separated lists, so a custom
+// role name must be exactly one token or it would expand into other roles.
+export function isValidCustomRoleName(roleName: string) {
+  const tokens = splitRoles(roleName)
+  return tokens.length === 1 && tokens[0] === roleName && !roleIncludesOwner(roleName)
+}
+
 function titleCase(value: string) {
   return value
     .split(/\s+/)
@@ -343,7 +350,7 @@ export async function listAssignableRoles(orgId: OrgId) {
     .from(OrganizationRoleTable)
     .where(eq(OrganizationRoleTable.organizationId, orgId))
 
-  return new Set(rows.map((row) => row.role))
+  return new Set(rows.map((row) => row.role).filter(isValidCustomRoleName))
 }
 
 async function insertMemberIfMissing(input: {

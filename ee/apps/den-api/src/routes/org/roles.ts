@@ -7,7 +7,7 @@ import { z } from "zod"
 import { db } from "../../db.js"
 import { jsonValidator, paramValidator, requireUserMiddleware, resolveOrganizationContextMiddleware } from "../../middleware/index.js"
 import { emptyResponse, forbiddenSchema, invalidRequestSchema, jsonResponse, notFoundSchema, successSchema, unauthorizedSchema } from "../../openapi.js"
-import { serializePermissionRecord } from "../../orgs.js"
+import { isValidCustomRoleName, serializePermissionRecord } from "../../orgs.js"
 import type { OrgRouteVariables } from "./shared.js"
 import { createRoleId, ensureOwner, idParamSchema, normalizeRoleName, replaceRoleValue, splitRoles } from "./shared.js"
 
@@ -54,8 +54,8 @@ export function registerOrgRoleRoutes<T extends { Variables: OrgRouteVariables }
     const input = c.req.valid("json")
 
     const roleName = normalizeRoleName(input.roleName)
-    if (roleName === "owner") {
-      return c.json({ error: "invalid_role", message: "Owner is managed by the system." }, 400)
+    if (!isValidCustomRoleName(roleName)) {
+      return c.json({ error: "invalid_role", message: "Role names cannot be owner or contain commas." }, 400)
     }
 
     const existingByName = await db
@@ -126,8 +126,8 @@ export function registerOrgRoleRoutes<T extends { Variables: OrgRouteVariables }
     }
 
     const nextRoleName = input.roleName ? normalizeRoleName(input.roleName) : roleRow.role
-    if (nextRoleName === "owner") {
-      return c.json({ error: "invalid_role", message: "Owner is managed by the system." }, 400)
+    if (input.roleName && !isValidCustomRoleName(nextRoleName)) {
+      return c.json({ error: "invalid_role", message: "Role names cannot be owner or contain commas." }, 400)
     }
 
     if (nextRoleName !== roleRow.role) {
