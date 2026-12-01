@@ -43,6 +43,11 @@ function sanitizeFilename(filename: string, fallbackPrefix: string, fallbackExt:
   return `${base}${fallbackExt}`;
 }
 
+export type FetchedInboundMedia = {
+  buffer: Uint8Array;
+  mimeType?: string;
+};
+
 export class MediaStore {
   constructor(private readonly rootDir: string) {}
 
@@ -93,16 +98,13 @@ export class MediaStore {
     };
   }
 
-  async downloadInbound(input: {
-    channel: string;
-    identityId: string;
-    peerId: string;
-    kind: MediaKind;
+  // Reads the remote file into memory without touching disk, so callers can
+  // decide whether to accept the message before anything is persisted.
+  async fetchInbound(input: {
     url: string;
     headers?: Record<string, string>;
-    filename?: string;
     mimeType?: string;
-  }): Promise<StoredMediaFile> {
+  }): Promise<FetchedInboundMedia> {
     const response = await fetch(input.url, {
       headers: input.headers,
     });
@@ -117,14 +119,31 @@ export class MediaStore {
 
     const mimeType = input.mimeType || response.headers.get("content-type") || undefined;
     const arrayBuffer = await response.arrayBuffer();
+    return {
+      buffer: new Uint8Array(arrayBuffer),
+      ...(mimeType ? { mimeType } : {}),
+    };
+  }
+
+  async downloadInbound(input: {
+    channel: string;
+    identityId: string;
+    peerId: string;
+    kind: MediaKind;
+    url: string;
+    headers?: Record<string, string>;
+    filename?: string;
+    mimeType?: string;
+  }): Promise<StoredMediaFile> {
+    const fetched = await this.fetchInbound(input);
     return this.saveInboundBuffer({
       channel: input.channel,
       identityId: input.identityId,
       peerId: input.peerId,
       kind: input.kind,
-      buffer: new Uint8Array(arrayBuffer),
+      buffer: fetched.buffer,
       ...(input.filename ? { filename: input.filename } : {}),
-      ...(mimeType ? { mimeType } : {}),
+      ...(fetched.mimeType ? { mimeType: fetched.mimeType } : {}),
     });
   }
 

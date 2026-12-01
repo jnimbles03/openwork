@@ -9,7 +9,7 @@ import { WebClient } from "@slack/web-api";
 import type { Config, SlackIdentity } from "./config.js";
 import { classifyDeliveryError, withDeliveryRetry } from "./delivery.js";
 import type { InboundMessagePart, MediaKind, MessageDeliveryResult, OutboundMessagePart } from "./media.js";
-import type { MediaStore } from "./media-store.js";
+import type { FetchedInboundMedia, MediaStore } from "./media-store.js";
 
 export type InboundMessage = {
   channel: "slack";
@@ -59,6 +59,10 @@ export function parseSlackPeerId(peerId: string): SlackPeer {
   return { channelId: channelId || trimmed };
 }
 
+function isDirectMessageChannel(channelId: string): boolean {
+  return channelId.startsWith("D");
+}
+
 export function stripSlackMention(text: string, botUserId: string | null): string {
   let next = text ?? "";
   if (botUserId) {
@@ -90,6 +94,12 @@ type SlackFileCandidate = {
   mimeType?: string;
   sizeBytes?: number;
   kind: MediaKind;
+};
+
+type FetchedSlackFile = {
+  candidate: SlackFileCandidate;
+  fetched?: FetchedInboundMedia;
+  failed?: InboundMessagePart;
 };
 
 export function createSlackAdapter(
@@ -156,43 +166,62 @@ export function createSlackAdapter(
     return files;
   };
 
-  const downloadSlackFile = async (peerId: string, candidate: SlackFileCandidate): Promise<InboundMessagePart> => {
-    if (!mediaStore) {
-      return {
-        type: "media",
-        media: {
-          id: candidate.id,
-          kind: candidate.kind,
-          source: "slack",
-          status: "failed",
-          ...(candidate.filename ? { filename: candidate.filename } : {}),
-          ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
-          ...(typeof candidate.sizeBytes === "number" ? { sizeBytes: candidate.sizeBytes } : {}),
-          providerFileId: candidate.id,
-          providerUrl: candidate.url,
-          error: "media store unavailable",
-        },
-      };
-    }
+  const failedSlackFilePart = (candidate: SlackFileCandidate, error: string): InboundMessagePart => ({
+    type: "media",
+    media: {
+      id: candidate.id,
+      kind: candidate.kind,
+      source: "slack",
+      status: "failed",
+      ...(candidate.filename ? { filename: candidate.filename } : {}),
+      ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+      ...(typeof candidate.sizeBytes === "number" ? { sizeBytes: candidate.sizeBytes } : {}),
+      providerFileId: candidate.id,
+      providerUrl: candidate.url,
+      error,
+    },
+  });
 
+  const fetchSlackFile = async (candidate: SlackFileCandidate): Promise<FetchedSlackFile> => {
+    if (!mediaStore) {
+      return { candidate, failed: failedSlackFilePart(candidate, "media store unavailable") };
+    }
     try {
-      const stored = await withDeliveryRetry(
+      const fetched = await withDeliveryRetry(
         "slack.download",
         () =>
-          mediaStore.downloadInbound({
-            channel: "slack",
-            identityId: identity.id,
-            peerId,
-            kind: candidate.kind,
+          mediaStore.fetchInbound({
             url: candidate.url,
             headers: {
               Authorization: `Bearer ${botToken}`,
             },
-            ...(candidate.filename ? { filename: candidate.filename } : {}),
             ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
           }),
         { logger: log },
       );
+      return { candidate, fetched };
+    } catch (error) {
+      const classified = classifyDeliveryError(error);
+      return { candidate, failed: failedSlackFilePart(candidate, `${classified.code}: ${classified.message}`) };
+    }
+  };
+
+  const storeSlackFile = async (peerId: string, file: FetchedSlackFile): Promise<InboundMessagePart> => {
+    const { candidate, fetched } = file;
+    if (!fetched || !mediaStore) {
+      return file.failed ?? failedSlackFilePart(candidate, "media store unavailable");
+    }
+
+    try {
+      const stored = await mediaStore.saveInboundBuffer({
+        channel: "slack",
+        identityId: identity.id,
+        peerId,
+        kind: candidate.kind,
+        buffer: fetched.buffer,
+        ...(candidate.filename ? { filename: candidate.filename } : {}),
+        ...(fetched.mimeType ? { mimeType: fetched.mimeType } : {}),
+      });
 
       return {
         type: "media",
@@ -211,21 +240,7 @@ export function createSlackAdapter(
       };
     } catch (error) {
       const classified = classifyDeliveryError(error);
-      return {
-        type: "media",
-        media: {
-          id: candidate.id,
-          kind: candidate.kind,
-          source: "slack",
-          status: "failed",
-          ...(candidate.filename ? { filename: candidate.filename } : {}),
-          ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
-          ...(typeof candidate.sizeBytes === "number" ? { sizeBytes: candidate.sizeBytes } : {}),
-          providerFileId: candidate.id,
-          providerUrl: candidate.url,
-          error: `${classified.code}: ${classified.message}`,
-        },
-      };
+      return failedSlackFilePart(candidate, `${classified.code}: ${classified.message}`);
     }
   };
 
@@ -270,26 +285,43 @@ export function createSlackAdapter(
     return { ok: false, channelId, textRaw, userId, files, threadTs, ts };
   };
 
-  socket.on("message", async (args: unknown) => {
-    const ack = (args as { ack?: unknown })?.ack;
-    await safeAck(ack);
+  // `config` is shared with the bridge, which updates groupsEnabled in place when
+  // the router toggle changes, so this must be read live rather than captured.
+  const isChannelAllowed = (channelId: string) =>
+    isDirectMessageChannel(channelId) || config.groupsEnabled === true;
 
-    const event = (args as { event?: unknown })?.event as SlackEvent | undefined;
-    if (!event || typeof event !== "object") return;
-    const filtered = shouldIgnore(event);
-    if (filtered.ok) return;
-
-    // Only respond to direct messages by default.
-    const isDm = filtered.channelId.startsWith("D");
-    if (!isDm) return;
-
-    const peerId = formatSlackPeerId({ channelId: filtered.channelId, ...(filtered.threadTs ? { threadTs: filtered.threadTs } : {}) });
-    const parts: InboundMessagePart[] = [];
-    if (filtered.textRaw.trim()) {
-      parts.push({ type: "text", text: filtered.textRaw.trim() });
+  const receive = async (input: {
+    event: SlackEvent;
+    channelId: string;
+    peerId: string;
+    text: string;
+    files: SlackFileCandidate[];
+  }) => {
+    const { channelId, peerId } = input;
+    if (!isChannelAllowed(channelId)) {
+      log.debug({ channelId }, "slack message ignored (groups disabled)");
+      return;
     }
-    for (const file of filtered.files) {
-      parts.push(await downloadSlackFile(peerId, file));
+
+    const fetchedFiles: FetchedSlackFile[] = [];
+    for (const file of input.files) {
+      fetchedFiles.push(await fetchSlackFile(file));
+    }
+
+    // Accept or refuse once all remote reads are done and before anything is
+    // written to disk or handed to the bridge, so a groups change made while
+    // the message was in flight is honored.
+    if (!isChannelAllowed(channelId)) {
+      log.debug({ channelId }, "slack message ignored (groups disabled)");
+      return;
+    }
+
+    const parts: InboundMessagePart[] = [];
+    if (input.text) {
+      parts.push({ type: "text", text: input.text });
+    }
+    for (const file of fetchedFiles) {
+      parts.push(await storeSlackFile(peerId, file));
     }
     if (parts.length === 0) return;
     const text = parts
@@ -305,11 +337,27 @@ export function createSlackAdapter(
         peerId,
         text,
         parts,
-        raw: event,
+        raw: input.event,
       });
     } catch (error) {
       log.error({ error, peerId }, "slack inbound handler failed");
     }
+  };
+
+  socket.on("message", async (args: unknown) => {
+    const ack = (args as { ack?: unknown })?.ack;
+    await safeAck(ack);
+
+    const event = (args as { event?: unknown })?.event as SlackEvent | undefined;
+    if (!event || typeof event !== "object") return;
+    const filtered = shouldIgnore(event);
+    if (filtered.ok) return;
+
+    // Plain channel messages are never accepted; channels go through app_mention.
+    if (!isDirectMessageChannel(filtered.channelId)) return;
+
+    const peerId = formatSlackPeerId({ channelId: filtered.channelId, ...(filtered.threadTs ? { threadTs: filtered.threadTs } : {}) });
+    await receive({ event, channelId: filtered.channelId, peerId, text: filtered.textRaw.trim(), files: filtered.files });
   });
 
   socket.on("app_mention", async (args: unknown) => {
@@ -324,32 +372,7 @@ export function createSlackAdapter(
     const rootThread = filtered.threadTs || filtered.ts;
     const peerId = formatSlackPeerId({ channelId: filtered.channelId, ...(rootThread ? { threadTs: rootThread } : {}) });
     const text = stripSlackMention(filtered.textRaw, botUserId);
-    const parts: InboundMessagePart[] = [];
-    if (text) {
-      parts.push({ type: "text", text });
-    }
-    for (const file of filtered.files) {
-      parts.push(await downloadSlackFile(peerId, file));
-    }
-    if (parts.length === 0) return;
-    const promptText = parts
-      .filter((part): part is { type: "text"; text: string } => part.type === "text")
-      .map((part) => part.text)
-      .join("\n")
-      .trim();
-
-    try {
-      await onMessage({
-        channel: "slack",
-        identityId: identity.id,
-        peerId,
-        text: promptText,
-        parts,
-        raw: event,
-      });
-    } catch (error) {
-      log.error({ error, peerId }, "slack inbound handler failed");
-    }
+    await receive({ event, channelId: filtered.channelId, peerId, text, files: filtered.files });
   });
 
   const sendMessageInternal = async (

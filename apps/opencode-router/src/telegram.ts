@@ -4,7 +4,7 @@ import type { Logger } from "pino";
 import type { Config, TelegramIdentity } from "./config.js";
 import { classifyDeliveryError, withDeliveryRetry } from "./delivery.js";
 import type { InboundMessagePart, MediaKind, MessageDeliveryResult, OutboundMessagePart } from "./media.js";
-import type { MediaStore } from "./media-store.js";
+import type { FetchedInboundMedia, MediaStore } from "./media-store.js";
 import { chunkText } from "./text.js";
 
 export type InboundMessage = {
@@ -155,26 +155,32 @@ export function createTelegramAdapter(
     return candidates;
   };
 
-  const downloadCandidate = async (
-    chatId: string,
-    candidate: TelegramMediaCandidate,
-  ): Promise<InboundMessagePart> => {
+  type FetchedTelegramMedia = {
+    candidate: TelegramMediaCandidate;
+    url?: string;
+    fetched?: FetchedInboundMedia;
+    failed?: InboundMessagePart;
+  };
+
+  const failedCandidatePart = (candidate: TelegramMediaCandidate, error: string): InboundMessagePart => ({
+    type: "media",
+    media: {
+      id: candidate.fileUniqueId || candidate.fileId,
+      kind: candidate.kind,
+      source: "telegram",
+      status: "failed",
+      providerFileId: candidate.fileId,
+      ...(candidate.fileUniqueId ? { providerFileUniqueId: candidate.fileUniqueId } : {}),
+      ...(candidate.filename ? { filename: candidate.filename } : {}),
+      ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
+      ...(typeof candidate.sizeBytes === "number" ? { sizeBytes: candidate.sizeBytes } : {}),
+      error,
+    },
+  });
+
+  const fetchCandidate = async (candidate: TelegramMediaCandidate): Promise<FetchedTelegramMedia> => {
     if (!mediaStore) {
-      return {
-        type: "media",
-        media: {
-          id: candidate.fileUniqueId || candidate.fileId,
-          kind: candidate.kind,
-          source: "telegram",
-          status: "failed",
-          providerFileId: candidate.fileId,
-          ...(candidate.fileUniqueId ? { providerFileUniqueId: candidate.fileUniqueId } : {}),
-          ...(candidate.filename ? { filename: candidate.filename } : {}),
-          ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
-          ...(typeof candidate.sizeBytes === "number" ? { sizeBytes: candidate.sizeBytes } : {}),
-          error: "media store unavailable",
-        },
-      };
+      return { candidate, failed: failedCandidatePart(candidate, "media store unavailable") };
     }
 
     try {
@@ -189,20 +195,38 @@ export function createTelegramAdapter(
       }
 
       const url = `https://api.telegram.org/file/bot${token}/${filePath}`;
-      const stored = await withDeliveryRetry(
+      const fetched = await withDeliveryRetry(
         "telegram.download",
         () =>
-          mediaStore.downloadInbound({
-            channel: "telegram",
-            identityId: identity.id,
-            peerId: chatId,
-            kind: candidate.kind,
+          mediaStore.fetchInbound({
             url,
-            ...(candidate.filename ? { filename: candidate.filename } : {}),
             ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
           }),
         { logger: log },
       );
+      return { candidate, url, fetched };
+    } catch (error) {
+      const classified = classifyDeliveryError(error);
+      return { candidate, failed: failedCandidatePart(candidate, `${classified.code}: ${classified.message}`) };
+    }
+  };
+
+  const storeCandidate = async (chatId: string, media: FetchedTelegramMedia): Promise<InboundMessagePart> => {
+    const { candidate, url, fetched } = media;
+    if (!fetched || !url || !mediaStore) {
+      return media.failed ?? failedCandidatePart(candidate, "media store unavailable");
+    }
+
+    try {
+      const stored = await mediaStore.saveInboundBuffer({
+        channel: "telegram",
+        identityId: identity.id,
+        peerId: chatId,
+        kind: candidate.kind,
+        buffer: fetched.buffer,
+        ...(candidate.filename ? { filename: candidate.filename } : {}),
+        ...(fetched.mimeType ? { mimeType: fetched.mimeType } : {}),
+      });
 
       return {
         type: "media",
@@ -222,21 +246,7 @@ export function createTelegramAdapter(
       };
     } catch (error) {
       const classified = classifyDeliveryError(error);
-      return {
-        type: "media",
-        media: {
-          id: candidate.fileUniqueId || candidate.fileId,
-          kind: candidate.kind,
-          source: "telegram",
-          status: "failed",
-          providerFileId: candidate.fileId,
-          ...(candidate.fileUniqueId ? { providerFileUniqueId: candidate.fileUniqueId } : {}),
-          ...(candidate.filename ? { filename: candidate.filename } : {}),
-          ...(candidate.mimeType ? { mimeType: candidate.mimeType } : {}),
-          ...(typeof candidate.sizeBytes === "number" ? { sizeBytes: candidate.sizeBytes } : {}),
-          error: `${classified.code}: ${classified.message}`,
-        },
-      };
+      return failedCandidatePart(candidate, `${classified.code}: ${classified.message}`);
     }
   };
 
@@ -302,8 +312,20 @@ export function createTelegramAdapter(
       parts.push({ type: "text", text: text.trim() });
     }
 
+    const fetchedMedia: FetchedTelegramMedia[] = [];
     for (const candidate of mediaCandidates) {
-      const part = await downloadCandidate(String(msg.chat.id), candidate);
+      fetchedMedia.push(await fetchCandidate(candidate));
+    }
+
+    // Re-read the live flag once remote reads are done and before anything is
+    // written to disk or handed to the bridge.
+    if (isGroup && !config.groupsEnabled) {
+      log.debug({ chatId: msg.chat.id, chatType }, "telegram message ignored (groups disabled)");
+      return;
+    }
+
+    for (const media of fetchedMedia) {
+      const part = await storeCandidate(String(msg.chat.id), media);
       if ((msg.caption ?? "").trim() && part.type === "media") {
         parts.push({ ...part, caption: msg.caption?.trim() });
       } else {
