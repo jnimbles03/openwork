@@ -7,7 +7,7 @@ import { ApprovalService } from "./approvals.js";
 import { addPlugin, listPlugins, normalizePluginSpec, removePlugin } from "./plugins.js";
 import { sanitizePortableOpencodeConfig } from "./portable-opencode.js";
 import { addMcp, listMcp, removeMcp, setMcpEnabled } from "./mcp.js";
-import { deleteSkill, listSkills, upsertSkill } from "./skills.js";
+import { deleteSkill, listSkills, readSkillFile, upsertSkill } from "./skills.js";
 import { installHubSkill, listHubSkills } from "./skill-hub.js";
 import { deleteCommand, listCommands, repairCommands, upsertCommand } from "./commands.js";
 import { ApiError, formatError } from "./errors.js";
@@ -2454,7 +2454,7 @@ function createRoutes(
     if (!item) {
       throw new ApiError(404, "skill_not_found", `Skill not found: ${name}`);
     }
-    const content = await readFile(item.path, "utf8");
+    const content = await readSkillFile(item.path);
     return jsonResponse({ item, content });
   });
 
@@ -3327,7 +3327,7 @@ async function exportWorkspace(
     skills.map(async (skill) => ({
       name: skill.name,
       description: skill.description,
-      content: await readFile(skill.path, "utf8"),
+      content: await readSkillFile(skill.path),
     })),
   );
   const commandContents = await Promise.all(

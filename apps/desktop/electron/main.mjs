@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
-  cp,
   mkdir,
   readFile,
   readdir,
@@ -18,6 +17,15 @@ import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from "electron";
 import { registerMigrationIpc } from "./migration.mjs";
 import { createRuntimeManager } from "./runtime.mjs";
+import {
+  entryExists,
+  installSkillFolder,
+  isRealDirectory,
+  isRegularFile,
+  readRegularFile,
+  readSkillFolder,
+  writeRegularFile,
+} from "./skill-files.mjs";
 import { registerUpdaterIpc } from "./updater.mjs";
 import { exportWorkspaceConfig, importWorkspaceConfig } from "./workspace-archive.mjs";
 
@@ -753,7 +761,7 @@ async function findSkillDirsInRoot(root) {
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
     const direct = path.join(root, entry.name);
-    if (await pathExists(path.join(direct, "SKILL.md"))) {
+    if (await isRegularFile(path.join(direct, "SKILL.md"))) {
       found.push(direct);
       continue;
     }
@@ -762,7 +770,7 @@ async function findSkillDirsInRoot(root) {
     for (const nested of nestedEntries) {
       if (!nested.isDirectory()) continue;
       const nestedDir = path.join(direct, nested.name);
-      if (await pathExists(path.join(nestedDir, "SKILL.md"))) {
+      if (await isRegularFile(path.join(nestedDir, "SKILL.md"))) {
         found.push(nestedDir);
       }
     }
@@ -819,7 +827,7 @@ async function listLocalSkills(projectDir) {
       seen.add(name);
       let raw = "";
       try {
-        raw = await readFile(path.join(skillDir, "SKILL.md"), "utf8");
+        raw = await readRegularFile(path.join(skillDir, "SKILL.md"));
       } catch {
         raw = "";
       }
@@ -837,14 +845,16 @@ async function listLocalSkills(projectDir) {
 async function findSkillFile(projectDir, name) {
   const safeName = validateSkillName(name);
   for (const root of await collectSkillRoots(projectDir)) {
-    const direct = path.join(root, safeName, "SKILL.md");
-    if (await pathExists(direct)) return direct;
+    const directDir = path.join(root, safeName);
+    const direct = path.join(directDir, "SKILL.md");
+    if ((await isRealDirectory(directDir)) && (await isRegularFile(direct))) return direct;
 
     const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
-      const nested = path.join(root, entry.name, safeName, "SKILL.md");
-      if (await pathExists(nested)) return nested;
+      const nestedDir = path.join(root, entry.name, safeName);
+      const nested = path.join(nestedDir, "SKILL.md");
+      if ((await isRealDirectory(nestedDir)) && (await isRegularFile(nested))) return nested;
     }
   }
   return null;
@@ -1179,16 +1189,19 @@ async function handleDesktopInvoke(event, command, ...args) {
       if (!projectDir || !sourceDir) {
         throw new Error("projectDir and sourceDir are required");
       }
-      const skillRoot = await ensureProjectSkillRoot(projectDir);
       const name = validateSkillName(path.basename(sourceDir));
-      const destination = path.join(skillRoot, name);
-      if (await pathExists(destination)) {
-        if (!overwrite) {
-          return execResult(false, "", `Skill already exists at ${destination}`);
-        }
-        await rm(destination, { recursive: true, force: true });
+      let folder;
+      try {
+        folder = readSkillFolder(sourceDir);
+      } catch (error) {
+        return execResult(false, "", error instanceof Error ? error.message : String(error));
       }
-      await cp(sourceDir, destination, { recursive: true });
+      const skillRoot = await ensureProjectSkillRoot(projectDir);
+      const destination = path.join(skillRoot, name);
+      if ((await entryExists(destination)) && !overwrite) {
+        return execResult(false, "", `Skill already exists at ${destination}`);
+      }
+      await installSkillFolder(folder, skillRoot, name);
       return execResult(true, `Imported skill to ${destination}`);
     }
     case "installSkillTemplate": {
@@ -1216,7 +1229,7 @@ async function handleDesktopInvoke(event, command, ...args) {
       if (!skillPath) {
         throw new Error("Skill not found");
       }
-      return { path: skillPath, content: await readFile(skillPath, "utf8") };
+      return { path: skillPath, content: await readRegularFile(skillPath) };
     }
     case "writeLocalSkill": {
       const projectDir = String(args[0] ?? "").trim();
@@ -1226,7 +1239,7 @@ async function handleDesktopInvoke(event, command, ...args) {
       }
       const content = String(args[2] ?? "");
       const next = content.endsWith("\n") ? content : `${content}\n`;
-      await writeFile(skillPath, next, "utf8");
+      await writeRegularFile(skillPath, next);
       return execResult(true, `Saved skill ${path.basename(path.dirname(skillPath))}`);
     }
     case "uninstallSkill": {
