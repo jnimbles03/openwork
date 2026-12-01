@@ -82,7 +82,9 @@ pub fn resolve_openwork_port(
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_openwork_port, OPENWORK_PORT_RANGE_END, OPENWORK_PORT_RANGE_START};
+    use super::{
+        build_openwork_args, resolve_openwork_port, OPENWORK_PORT_RANGE_END, OPENWORK_PORT_RANGE_START,
+    };
     use std::collections::HashSet;
     use std::net::TcpListener;
     use std::time::Duration;
@@ -142,6 +144,40 @@ mod tests {
 
         release.join().expect("join release thread");
         assert_eq!(resolved, preferred_port);
+    }
+
+    fn approval_mode(args: &[String]) -> Option<&str> {
+        args.windows(2)
+            .find(|pair| pair[0] == "--approval")
+            .map(|pair| pair[1].as_str())
+    }
+
+    #[test]
+    fn remote_interface_spawn_uses_manual_approval() {
+        let args = build_openwork_args(
+            "0.0.0.0",
+            48_000,
+            &["/tmp/openwork-workspace".to_string()],
+            None,
+            Some("/tmp/openwork-workspace"),
+        );
+        assert_eq!(approval_mode(&args), Some("manual"));
+        assert!(args.windows(2).any(|pair| pair[0] == "--host" && pair[1] == "0.0.0.0"));
+    }
+
+    #[test]
+    fn loopback_spawn_keeps_automatic_approval() {
+        let args = build_openwork_args(
+            "127.0.0.1",
+            48_000,
+            &["/tmp/openwork-workspace".to_string()],
+            None,
+            Some("/tmp/openwork-workspace"),
+        );
+        assert_eq!(approval_mode(&args), Some("auto"));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair[0] == "--host" && pair[1] == "127.0.0.1"));
     }
 }
 
