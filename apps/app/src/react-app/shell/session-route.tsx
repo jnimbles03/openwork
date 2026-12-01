@@ -57,7 +57,12 @@ import { t } from "../../i18n";
 import { useLocal } from "../kernel/local-provider";
 import { usePlatform } from "../kernel/platform";
 import { SessionPage } from "../domains/session/chat/session-page";
-import { isDesktopProviderBlocked } from "../../app/cloud/desktop-app-restrictions";
+import {
+  authorizeDesktopPromptModel,
+  isDesktopModelAllowed,
+  readWorkspaceCloudProviders,
+} from "../../app/cloud/desktop-app-restrictions";
+import type { CloudImportedProvider } from "../../app/cloud/import-state";
 import { useCheckDesktopRestriction } from "../domains/cloud/desktop-config-provider";
 import { useRestrictionNotice } from "../domains/cloud/restriction-notice-provider";
 import { ReactSessionRuntime } from "../domains/session/sync/runtime-sync";
@@ -370,6 +375,7 @@ export function SessionRoute() {
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [modelPickerQuery, setModelPickerQuery] = useState("");
   const [modelOptions, setModelOptions] = useState<ModelOption[]>([]);
+  const [modelPickerCloudProviders, setModelPickerCloudProviders] = useState<CloudImportedProvider[]>([]);
   const [providers, setProviders] = useState<ProviderListItem[]>([]);
   const [providerConnectedIds, setProviderConnectedIds] = useState<string[]>([]);
   const [permissionReplyBusy, setPermissionReplyBusy] = useState(false);
@@ -1114,6 +1120,16 @@ export function SessionRoute() {
   useEffect(() => {
     if (!modelPickerOpen || !opencodeClient) return;
     let cancelled = false;
+    setModelPickerCloudProviders([]);
+    if (client && selectedWorkspaceId) {
+      void readWorkspaceCloudProviders({ client, workspaceId: selectedWorkspaceId })
+        .then((cloudProviders) => {
+          if (!cancelled) setModelPickerCloudProviders(cloudProviders);
+        })
+        .catch(() => {
+          // Leave the list empty so the cloud-only restriction fails closed.
+        });
+    }
     void (async () => {
       try {
         const res = await opencodeClient.config.providers({
@@ -1157,33 +1173,24 @@ export function SessionRoute() {
     return () => {
       cancelled = true;
     };
-  }, [modelPickerOpen, opencodeClient, selectedWorkspaceRoot]);
+  }, [client, modelPickerOpen, opencodeClient, selectedWorkspaceId, selectedWorkspaceRoot]);
 
   // Apply org-level restrictions (dev #1505) on top of the raw model list
   // so the picker never surfaces blocked options:
   //   - `blockZenModel` hides the built-in OpenCode provider entries
-  //   - `disallowNonCloudModels` hides providers that aren't currently
-  //     connected via cloud (a provider with models[] filled counts as
-  //     connected in this list — see the loader above)
-  const allowedModelOptions = useMemo(() => {
-    const restrictToCloud = checkDesktopRestriction({
-      restriction: "disallowNonCloudModels",
-    });
-    return modelOptions.filter((option) => {
-      if (
-        isDesktopProviderBlocked({
-          providerId: option.providerID,
+  //   - `disallowNonCloudModels` keeps only models imported through the
+  //     organization cloud connection for this workspace
+  const allowedModelOptions = useMemo(
+    () =>
+      modelOptions.filter((option) =>
+        isDesktopModelAllowed({
+          model: { providerID: option.providerID, modelID: option.modelID },
           checkRestriction: checkDesktopRestriction,
-        })
-      ) {
-        return false;
-      }
-      if (restrictToCloud && !option.isConnected) {
-        return false;
-      }
-      return true;
-    });
-  }, [checkDesktopRestriction, modelOptions]);
+          cloudProviders: modelPickerCloudProviders,
+        }),
+      ),
+    [checkDesktopRestriction, modelOptions, modelPickerCloudProviders],
+  );
 
   const listSlashCommands = useCallback(async (): Promise<SlashCommandOption[]> => {
     // engineReloadVersion is included so the callback identity changes after
@@ -1242,11 +1249,19 @@ export function SessionRoute() {
           return;
         }
 
+        const model = await authorizeDesktopPromptModel({
+          model: local.prefs.defaultModel,
+          checkRestriction: checkDesktopRestriction,
+          loadCloudProviders: () =>
+            readWorkspaceCloudProviders({ client, workspaceId: selectedWorkspaceId }),
+        });
+
         if (draft.command) {
           const result = await opencodeClient.session.command({
             sessionID: selectedSessionId,
             command: draft.command.name,
             arguments: draft.command.arguments,
+            ...(model ? { model: `${model.providerID}/${model.modelID}` } : {}),
           });
           if (result.error) {
             throw new Error(serializeSDKError(result.error));
@@ -1267,7 +1282,7 @@ export function SessionRoute() {
         const result = await opencodeClient.session.promptAsync({
           sessionID: selectedSessionId,
           parts,
-          model: local.prefs.defaultModel ?? undefined,
+          model: model ?? undefined,
           agent: selectedAgent ?? undefined,
           ...(local.prefs.modelVariant ? { variant: local.prefs.modelVariant } : {}),
           ...(envSystemContext ? { system: envSystemContext } : {}),
@@ -1316,6 +1331,7 @@ export function SessionRoute() {
       },
     };
   }, [
+    checkDesktopRestriction,
     client,
     local,
     listSlashCommands,

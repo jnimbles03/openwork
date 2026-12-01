@@ -57,7 +57,12 @@ import {
   workspaceSetSelected,
   type WorkspaceInfo,
 } from "../../app/lib/desktop";
-import { isDesktopProviderBlocked } from "../../app/cloud/desktop-app-restrictions";
+import {
+  isDesktopModelAllowed,
+  isDesktopProviderBlocked,
+  readWorkspaceCloudProviders,
+} from "../../app/cloud/desktop-app-restrictions";
+import type { CloudImportedProvider } from "../../app/cloud/import-state";
 import { useCheckDesktopRestriction, useDesktopConfig } from "../domains/cloud/desktop-config-provider";
 import { useCloudProviderAutoSync } from "../domains/cloud/use-cloud-provider-auto-sync";
 import { isDesktopRuntime, isElectronRuntime, isMacPlatform, normalizeDirectoryPath, safeStringify } from "../../app/utils";
@@ -356,6 +361,7 @@ export function SettingsRoute() {
   const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const [modelPickerQuery, setModelPickerQuery] = useState("");
   const [modelOptions, setModelOptions] = useState<ModelOption[]>([]);
+  const [modelPickerCloudProviders, setModelPickerCloudProviders] = useState<CloudImportedProvider[]>([]);
   const emptyWorkspaceDisplay = useMemo<WorkspaceDisplay>(
     () => ({
       id: "",
@@ -623,6 +629,17 @@ export function SettingsRoute() {
     if (!modelPickerOpen || !opencodeClient) return;
     let cancelled = false;
     void providerAuthStore.refreshProviders();
+    setModelPickerCloudProviders([]);
+    const workspaceId = selectedWorkspace?.id?.trim() ?? "";
+    if (openworkClient && workspaceId) {
+      void readWorkspaceCloudProviders({ client: openworkClient, workspaceId })
+        .then((cloudProviders) => {
+          if (!cancelled) setModelPickerCloudProviders(cloudProviders);
+        })
+        .catch(() => {
+          // Leave the list empty so the cloud-only restriction fails closed.
+        });
+    }
     void (async () => {
       try {
         const res = await opencodeClient.config.providers({
@@ -662,7 +679,19 @@ export function SettingsRoute() {
     return () => {
       cancelled = true;
     };
-  }, [modelPickerOpen, opencodeClient, selectedWorkspaceRoot]);
+  }, [modelPickerOpen, opencodeClient, openworkClient, selectedWorkspace?.id, selectedWorkspaceRoot]);
+
+  const allowedModelOptions = useMemo(
+    () =>
+      modelOptions.filter((option) =>
+        isDesktopModelAllowed({
+          model: { providerID: option.providerID, modelID: option.modelID },
+          checkRestriction: checkDesktopRestriction,
+          cloudProviders: modelPickerCloudProviders,
+        }),
+      ),
+    [checkDesktopRestriction, modelOptions, modelPickerCloudProviders],
+  );
 
   useEffect(() => {
     local.setUi((previous) => ({ ...previous, view: "settings", tab: route.tab }));
@@ -1416,8 +1445,8 @@ export function SettingsRoute() {
       />
       <ModelPickerModal
         open={modelPickerOpen}
-        options={modelOptions}
-        filteredOptions={modelOptions.filter((opt) => {
+        options={allowedModelOptions}
+        filteredOptions={allowedModelOptions.filter((opt) => {
           const q = modelPickerQuery.trim().toLowerCase();
           if (!q) return true;
           return (
