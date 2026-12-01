@@ -70,6 +70,10 @@ export function registerOrgMemberRoutes<T extends { Variables: OrgRouteVariables
     }
 
     const role = normalizeRoleName(input.role)
+    if (roleIncludesOwner(role)) {
+      return c.json({ error: "owner_role_locked", message: "Owner can only be assigned during organization creation." }, 400)
+    }
+
     const availableRoles = await listAssignableRoles(payload.organization.id)
     if (!availableRoles.has(role)) {
       return c.json({ error: "invalid_role", message: "Choose one of the existing organization roles." }, 400)

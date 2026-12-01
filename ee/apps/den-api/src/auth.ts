@@ -15,13 +15,14 @@ import {
   denOrganizationAccess,
   denOrganizationStaticRoles,
 } from "./organization-access.js";
-import { seedDefaultOrganizationRoles } from "./orgs.js";
+import { isValidCustomRoleName, seedDefaultOrganizationRoles } from "./orgs.js";
 import { createDenTypeId, normalizeDenTypeId } from "@openwork-ee/utils/typeid";
 import * as schema from "@openwork-ee/den-db/schema";
 import { apiKey } from "@better-auth/api-key";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { APIError } from "better-call";
 import { betterAuth } from "better-auth";
+import { createAuthMiddleware } from "better-auth/api";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { emailOTP, jwt, organization } from "better-auth/plugins";
 
@@ -97,6 +98,22 @@ function buildInvitationLink(invitationId: string) {
   ).toString();
 }
 
+function readRequestedCustomRoleName(path: string, body: unknown) {
+  if (!body || typeof body !== "object") {
+    return undefined;
+  }
+
+  if (path === "/organization/create-role") {
+    return (body as { role?: unknown }).role;
+  }
+
+  if (path === "/organization/update-role") {
+    return (body as { data?: { roleName?: unknown } }).data?.roleName;
+  }
+
+  return undefined;
+}
+
 function hasMcpScope(scopes: readonly string[]) {
   return scopes.some((scope) => scope.startsWith("mcp:"));
 }
@@ -114,6 +131,20 @@ export const auth = betterAuth({
     provider: "mysql",
     schema,
   }),
+  hooks: {
+    before: createAuthMiddleware(async (ctx) => {
+      const roleName = readRequestedCustomRoleName(ctx.path, ctx.body);
+      if (roleName === undefined) {
+        return;
+      }
+
+      if (typeof roleName !== "string" || !isValidCustomRoleName(roleName.toLowerCase())) {
+        throw new APIError("BAD_REQUEST", {
+          message: "Role names cannot be owner or contain commas.",
+        });
+      }
+    }),
+  },
   databaseHooks: {
     session: {
       create: {
@@ -263,6 +294,22 @@ export const auth = betterAuth({
           await seedDefaultOrganizationRoles(
             normalizeDenTypeId("organization", organization.id),
           );
+        },
+        beforeCreateInvitation: async ({ invitation }) => {
+          if (hasRole(invitation.role, "owner")) {
+            throw new APIError("BAD_REQUEST", {
+              message:
+                "Owner can only be assigned during organization creation.",
+            });
+          }
+        },
+        beforeAcceptInvitation: async ({ invitation }) => {
+          if (hasRole(invitation.role, "owner")) {
+            throw new APIError("BAD_REQUEST", {
+              message:
+                "Owner can only be assigned during organization creation.",
+            });
+          }
         },
         beforeRemoveMember: async ({ member }) => {
           if (hasRole(member.role, "owner")) {
