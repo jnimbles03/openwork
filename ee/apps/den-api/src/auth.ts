@@ -22,6 +22,7 @@ import { apiKey } from "@better-auth/api-key";
 import { oauthProvider } from "@better-auth/oauth-provider";
 import { APIError } from "better-call";
 import { betterAuth } from "better-auth";
+import { createAuthMiddleware } from "better-auth/api";
 import { drizzleAdapter } from "better-auth/adapters/drizzle";
 import { emailOTP, jwt, organization } from "better-auth/plugins";
 
@@ -101,6 +102,20 @@ function hasMcpScope(scopes: readonly string[]) {
   return scopes.some((scope) => scope.startsWith("mcp:"));
 }
 
+// API key metadata carries the organization scope that the organization
+// middleware trusts, so keys may only be minted or changed in-process by the
+// /v1/api-keys routes after their owner/admin check. `ctx.path` is the
+// endpoint's declared path, not the request URL, so URL variants cannot bypass this.
+const serverOnlyApiKeyPaths = new Set(["/api-key/create", "/api-key/update"]);
+
+const blockClientApiKeyMutations = createAuthMiddleware(async (ctx) => {
+  if (serverOnlyApiKeyPaths.has(ctx.path) && (ctx.request || ctx.headers)) {
+    throw new APIError("FORBIDDEN", {
+      message: "Organization API keys can only be managed through the workspace API key settings.",
+    });
+  }
+});
+
 export const auth = betterAuth({
   baseURL: env.betterAuthUrl,
   secret: env.betterAuthSecret,
@@ -114,6 +129,9 @@ export const auth = betterAuth({
     provider: "mysql",
     schema,
   }),
+  hooks: {
+    before: blockClientApiKeyMutations,
+  },
   databaseHooks: {
     session: {
       create: {
