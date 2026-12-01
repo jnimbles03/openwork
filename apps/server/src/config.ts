@@ -8,6 +8,9 @@ interface CliArgs {
   configPath?: string;
   host?: string;
   port?: number;
+  tlsCert?: string;
+  tlsKey?: string;
+  loopbackPort?: number;
   token?: string;
   hostToken?: string;
   approvalMode?: ApprovalMode;
@@ -112,6 +115,22 @@ export function parseCliArgs(argv: string[]): CliArgs {
       index += 1;
       continue;
     }
+    if (value === "--tls-cert") {
+      args.tlsCert = argv[index + 1];
+      index += 1;
+      continue;
+    }
+    if (value === "--tls-key") {
+      args.tlsKey = argv[index + 1];
+      index += 1;
+      continue;
+    }
+    if (value === "--loopback-port") {
+      const port = Number(argv[index + 1]);
+      if (!Number.isNaN(port)) args.loopbackPort = port;
+      index += 1;
+      continue;
+    }
     if (value === "--token") {
       args.token = argv[index + 1];
       index += 1;
@@ -181,6 +200,9 @@ export function printHelp(): void {
     "  --config <path>          Path to server.json",
     "  --host <host>            Hostname (default 127.0.0.1)",
     "  --port <port>            Port (default 8787)",
+    "  --tls-cert <path>        PEM certificate; serves --host/--port over HTTPS",
+    "  --tls-key <path>         PEM private key for --tls-cert",
+    "  --loopback-port <port>   Extra plain HTTP listener bound to 127.0.0.1 only",
     "  --token <token>          Client bearer token",
     "  --host-token <token>     Host approval token",
     "  --approval <mode>        manual | auto",
@@ -313,9 +335,21 @@ export async function resolveServerConfig(cli: CliArgs): Promise<ServerConfig> {
   const host = cli.host ?? process.env.OPENWORK_HOST ?? fileConfig.host ?? DEFAULT_HOST;
   const port = cli.port ?? (process.env.OPENWORK_PORT ? Number(process.env.OPENWORK_PORT) : undefined) ?? fileConfig.port ?? DEFAULT_PORT;
 
+  const tlsCert = cli.tlsCert?.trim();
+  const tlsKey = cli.tlsKey?.trim();
+  if (Boolean(tlsCert) !== Boolean(tlsKey)) {
+    throw new Error("--tls-cert and --tls-key must be provided together.");
+  }
+  const loopbackPort = cli.loopbackPort;
+  if (loopbackPort !== undefined && (!Number.isInteger(loopbackPort) || loopbackPort < 1 || loopbackPort > 65535)) {
+    throw new Error(`Invalid --loopback-port value: ${loopbackPort}`);
+  }
+
   return {
     host,
     port: Number.isNaN(port) ? DEFAULT_PORT : port,
+    ...(tlsCert && tlsKey ? { tls: { certPath: resolve(tlsCert), keyPath: resolve(tlsKey) } } : {}),
+    ...(loopbackPort !== undefined ? { loopbackPort } : {}),
     token,
     hostToken,
     configPath,
