@@ -151,8 +151,10 @@ export async function getOrInitializeOrganizationMetadata(organizationId: Organi
   return metadata
 }
 
-async function countOrganizationMembers(organizationId: OrganizationId) {
-  const rows = await db
+export type OrganizationLimitTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+async function countOrganizationMembers(tx: OrganizationLimitTransaction, organizationId: OrganizationId) {
+  const rows = await tx
     .select({ count: sql<number>`count(*)` })
     .from(MemberTable)
     .where(eq(MemberTable.organizationId, organizationId))
@@ -160,8 +162,8 @@ async function countOrganizationMembers(organizationId: OrganizationId) {
   return Number(rows[0]?.count ?? 0)
 }
 
-async function countPendingOrganizationInvitations(organizationId: OrganizationId) {
-  const rows = await db
+async function countPendingOrganizationInvitations(tx: OrganizationLimitTransaction, organizationId: OrganizationId) {
+  const rows = await tx
     .select({ count: sql<number>`count(*)` })
     .from(InvitationTable)
     .where(and(eq(InvitationTable.organizationId, organizationId), eq(InvitationTable.status, "pending"), gt(InvitationTable.expiresAt, new Date())))
@@ -169,8 +171,8 @@ async function countPendingOrganizationInvitations(organizationId: OrganizationI
   return Number(rows[0]?.count ?? 0)
 }
 
-async function countOrganizationWorkers(organizationId: OrganizationId) {
-  const rows = await db
+async function countOrganizationWorkers(tx: OrganizationLimitTransaction, organizationId: OrganizationId) {
+  const rows = await tx
     .select({ count: sql<number>`count(*)` })
     .from(WorkerTable)
     .where(eq(WorkerTable.org_id, organizationId))
@@ -178,19 +180,54 @@ async function countOrganizationWorkers(organizationId: OrganizationId) {
   return Number(rows[0]?.count ?? 0)
 }
 
-export async function getOrganizationLimitStatus(organizationId: OrganizationId, limitType: OrganizationLimitType) {
-  const metadata = await getOrInitializeOrganizationMetadata(organizationId)
-  const currentCount =
-    limitType === "members"
-      ? (await countOrganizationMembers(organizationId)) + (await countPendingOrganizationInvitations(organizationId))
-      : await countOrganizationWorkers(organizationId)
+export type OrganizationLimitReservation<T> =
+  | { reserved: true; value: T }
+  | { reserved: false; limit: number; currentCount: number }
 
-  const limit = metadata.limits[limitType]
+/**
+ * Runs `reserve` inside a transaction that holds the organization row lock,
+ * so the count and the caller's insert commit together. Any other reservation
+ * for the same organization waits on the lock and then counts the committed
+ * rows. The lock must be the first statement: InnoDB takes the transaction's
+ * read snapshot at its first non-locking read, which has to come after it.
+ * Work that should only happen for a committed seat (provisioning, email)
+ * belongs after this resolves, not inside `reserve`.
+ */
+export async function reserveOrganizationLimitSeat<T>(
+  organizationId: OrganizationId,
+  limitType: OrganizationLimitType,
+  reserve: (tx: OrganizationLimitTransaction) => Promise<T>,
+): Promise<OrganizationLimitReservation<T>> {
+  return db.transaction(async (tx) => {
+    const rows = await tx
+      .select({ metadata: OrganizationTable.metadata })
+      .from(OrganizationTable)
+      .where(eq(OrganizationTable.id, organizationId))
+      .limit(1)
+      .for("update")
 
-  return {
-    metadata,
-    currentCount,
-    limit,
-    exceeded: currentCount >= limit,
-  }
+    if (!rows[0]) {
+      throw new Error("organization_not_found")
+    }
+
+    const { metadata, changed } = normalizeOrganizationMetadata(rows[0].metadata)
+    if (changed) {
+      await tx
+        .update(OrganizationTable)
+        .set({ metadata })
+        .where(eq(OrganizationTable.id, organizationId))
+    }
+
+    const currentCount =
+      limitType === "members"
+        ? (await countOrganizationMembers(tx, organizationId)) + (await countPendingOrganizationInvitations(tx, organizationId))
+        : await countOrganizationWorkers(tx, organizationId)
+
+    const limit = metadata.limits[limitType]
+    if (currentCount >= limit) {
+      return { reserved: false as const, limit, currentCount }
+    }
+
+    return { reserved: true as const, value: await reserve(tx) }
+  })
 }
